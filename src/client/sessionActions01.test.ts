@@ -245,6 +245,24 @@ test("retry preserves original ID, prompt, attachments and model while persistin
   await assert.rejects(startChatTurn(ctx, "", [], "default", [], false, false, false, undefined, "original"), /original session/);
 });
 
+test("FreeHand direct send and delivery retry keep the explicit harness", async t => {
+  mockSubmissionStorage(t);
+  const requests: Array<Record<string, unknown>> = [];
+  t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+    assert.equal(url, "/api/chat");
+    requests.push(JSON.parse(String(options?.body)));
+    return new Response("");
+  });
+  const ctx = { ...recoveryContext(), currentModelPreferences: () => ({ selectedModel: "gpt-6.1-sol", selectedEffort: "high" }) };
+  await startChatTurn({ ...ctx, chatgptHarness: "freehand" }, "Test prompt", [], "default", [], false, false, false);
+  const [saved] = readPendingSubmissions();
+  assert.equal(saved.settings.chatgptHarness, "freehand");
+  await startChatTurn(ctx, "", [], "default", [], false, false, false, undefined, saved.id);
+  assert.deepEqual(requests.map(request => [request.turnId, request.chatgptHarness]), [[saved.id, "freehand"], [saved.id, "freehand"]]);
+  acknowledgeSubmissionEvent({ type: "session", data: { sessionId: "session", turnId: saved.id, message: "FreeHand preview runner started" } });
+  assert.equal(readPendingSubmissions().length, 0);
+});
+
 test("a failure before fetch remains recoverable and releases sending state", async t => {
   mockSubmissionStorage(t);
   const ctx = recoveryContext();
@@ -383,6 +401,25 @@ function queueFeedbackContext() {
   };
   return { ctx, state };
 }
+
+test("FreeHand queue and delivery retry keep the explicit harness", async t => {
+  mockSubmissionStorage(t);
+  const { ctx } = queueFeedbackContext();
+  const requests: Array<Record<string, unknown>> = [];
+  t.mock.method(globalThis, "fetch", async (url: string, options?: RequestInit) => {
+    assert.equal(url, "/api/pending-turns");
+    const request = JSON.parse(String(options?.body));
+    requests.push(request);
+    return requests.length === 1 ? Response.json({ error: "Queue unavailable" }, { status: 503 })
+      : Response.json({ ok: true, turn: { id: request.turnId, status: "todo" } });
+  });
+  await enqueuePrompt({ ...ctx, requestSettings: { model: "gpt-6.1-sol", chatgptHarness: "freehand" } },
+    "Queue this prompt", "queue", "default", [], [], false, false);
+  const [saved] = readPendingSubmissions();
+  assert.equal(saved.settings.chatgptHarness, "freehand");
+  await enqueuePrompt(ctx, "", "queue", "default", [], [], false, false, false, saved.id);
+  assert.deepEqual(requests.map(request => [request.turnId, request.chatgptHarness]), [[saved.id, "freehand"], [saved.id, "freehand"]]);
+});
 
 test("queue shows a pending item and clears the composer before the server responds", async t => {
   mockSubmissionStorage(t);

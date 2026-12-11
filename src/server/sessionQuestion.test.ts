@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   answerSessionQuestion,
   answerTransientSessionQuestion,
@@ -11,7 +14,7 @@ import {
 } from "./sessionQuestion.js";
 import type { SessionRecord } from "./sessionStore.js";
 import type { SideChatTranscriptEntry } from "../sideChatRoom.js";
-import { IsolatedLunaRunner, type IsolatedLunaRunnerOptions } from "./isolatedLunaRunner.js";
+import { IsolatedLunaRunner, type IsolatedLunaRunnerOptions, type IsolatedLunaRunOptions } from "./isolatedLunaRunner.js";
 
 const session: SessionRecord = {
   id: "session-1",
@@ -40,6 +43,17 @@ test("side-chat developer instructions identify the target and enforce read-only
   assert.match(instructions, /across Codex homes\/workspaces/);
   assert.match(instructions, /Only get_session and search_sessions are available/);
   assert.match(instructions, /Never.*fork.*goal.*todo/i);
+  assert.doesNotMatch(instructions, /host session's language and regional variant/);
+});
+
+test("interactive side-chat developer instructions require host-session language when steering or queueing", () => {
+  const instructions = buildSessionQuestionDeveloperInstructions(session, true);
+
+  assert.match(instructions, /whether steering with steerIfRunning=true, queueing a pending turn, or starting a new turn/);
+  assert.match(instructions, /write message in the host session's language and regional variant/);
+  assert.match(instructions, /host session's own user turns via get_session/);
+  assert.match(instructions, /fall back to the side-chat user's language only if the host session has no user turns yet/);
+  assert.match(instructions, /Keep code, identifiers, commands, paths, and quoted text in their original form/);
 });
 
 test("side-chat CLI config exposes only saved-history commands", () => {
@@ -90,9 +104,12 @@ test("Claude side chats resume one Claude session per Threadex session", async (
     assert.equal(calls[0].idleTimeout, true);
     assert.equal(calls[0].configDir, "/accounts/a");
     assert.deepEqual(calls[0].allowedTools, ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "WebFetch"]);
-    assert.deepEqual(calls[0].inspectorCli?.approvedCommands, ["get_session", "search_sessions", "prompt_session", "post_group_chat"]);
+    assert.deepEqual(calls[0].inspectorCli?.approvedCommands, ["get_session", "search_sessions", "prompt_session", "post_group_chat", "actor_list", "create_thread"]);
     assert.equal(calls[0].inspectorCli?.env.THREADEX_SIDE_CHAT_HOST_PROMPT, "1");
     assert.match(calls[0].systemPrompt, /When the user explicitly asks/);
+    assert.match(calls[0].systemPrompt, /create_thread/);
+    assert.match(calls[0].systemPrompt, /actor_list/);
+    assert.match(calls[0].systemPrompt, /steerIfRunning=true/);
     assert.doesNotMatch(calls[0].systemPrompt, /Never ask another side-chat agent, prompt a session/);
     assert.equal(calls[0].mcpServers, undefined);
     assert.match(calls[0].systemPrompt, /side chat for Threadex session claude-side-chat/);
@@ -196,6 +213,52 @@ test("Codex side chats sign in with the managed account and restart when its log
 
 test("a lone gearbox side chat sends the plain question", () => {
   assert.equal(buildSideChatRoomPrompt({ question: "Why?", actor: null, participants: [], history: [], unseen: [], replyTo: null }), "Why?");
+});
+
+test("Side Chat supplies inline file contents and native image input to each model provider", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "threadex-side-chat-test-"));
+  const notesPath = join(directory, "notes.txt");
+  const imagePath = join(directory, "map.png");
+  const note = "The attached answer is 42.";
+  writeFileSync(notesPath, note);
+  writeFileSync(imagePath, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+WZfcAAAAASUVORK5CYII=", "base64"));
+  const attachments = [
+    { id: "notes", name: "notes.txt", mimeType: "text/plain", size: note.length, path: notesPath },
+    { id: "map", name: "map.png", mimeType: "image/png", size: 68, path: imagePath }
+  ];
+  const verifyPrompt = (prompt: string) => {
+    assert.match(prompt, /Attached files:[\s\S]*notes\.txt[\s\S]*map\.png/);
+    assert.ok(prompt.includes(note));
+  };
+  const verifyImages = (images: unknown) => assert.deepEqual(images, [{ type: "image", path: imagePath, mimeType: "image/png" }]);
+  t.mock.method(IsolatedLunaRunner.prototype, "run", async (prompt: string, options: IsolatedLunaRunOptions) => {
+    verifyPrompt(prompt);
+    assert.deepEqual(options.localImagePaths, [imagePath]);
+    return { responseText: "Codex received the attachments", usage: null };
+  });
+  t.mock.method(IsolatedLunaRunner.prototype, "stop", () => undefined);
+  const common = {
+    question: "", attachments, context: { session: { ...session, id: "attachments" } },
+    workspace: { id: "workspace-2", name: "W", codexHome: "/tmp/home", cwd: "/tmp/project", created: "", updated: "" },
+    serverUrl: "http://127.0.0.1:8787"
+  };
+  const usage = { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, reasoningOutputTokens: 0, totalTokens: 2 };
+  try {
+    assert.equal((await answerSessionQuestion({ ...common, model: "gpt-6-sol" })).answer, "Codex received the attachments");
+    assert.equal((await answerSessionQuestion({ ...common, model: "haiku", runClaude: async ({ prompt, images }) => {
+      verifyPrompt(prompt);
+      verifyImages(images);
+      return { responseText: "Claude received the attachments", usage, sessionId: null };
+    } })).answer, "Claude received the attachments");
+    assert.equal((await answerSessionQuestion({ ...common, model: "gemini-4-neon", runAgy: async ({ prompt, images }) => {
+      verifyPrompt(prompt);
+      verifyImages(images);
+      return { responseText: "Antigravity received the attachments", usage, sessionId: null };
+    } })).answer, "Antigravity received the attachments");
+  } finally {
+    stopSessionQuestionRunners();
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("temporary side chats on Claude never persist or resume a session", async () => {

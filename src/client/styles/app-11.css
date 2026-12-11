@@ -300,22 +300,6 @@
   }
 }
 
-.composer > .composer-layout .composer-bar,
-.side-chat-composer > .composer-layout .composer-bar {
-  box-sizing: border-box;
-  height: var(--composer-toolbar-height);
-  min-height: var(--composer-toolbar-height);
-  margin: 0 -12px 0 calc(var(--composer-gear-width) - 12px);
-  padding: 0 10px;
-  border-top: 1px solid #d4d4d8;
-  background: #f8fafc;
-}
-
-/* Agent actors replace the gearbox, so the toolbar takes the full width. */
-.side-chat-composer[data-gearless="true"] > .composer-layout .composer-bar {
-  margin-left: -12px;
-}
-
 @media (max-width: 1440px) {
   .todo-view-tabs {
     display: flex;
@@ -682,6 +666,7 @@
 
 .side-chat-exchange {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0;
   border-bottom: 1px solid #e4e4e7;
 }
@@ -770,23 +755,6 @@
   min-width: 0;
   padding: 0;
   background: #ffffff;
-}
-
-.side-chat-composer .composer-shell {
-  min-height: 101px;
-  border-right: 0;
-  border-bottom: 0;
-  border-left: 0;
-  border-radius: 0;
-}
-
-.side-chat-composer .composer-layout {
-  --composer-gear-bottom-offset: 0px;
-}
-
-.chat[data-side-chat-open="true"] > .composer .composer-layout,
-.chat[data-side-chat-open="true"] .side-chat-composer .composer-layout {
-  --composer-gear-width: min(55%, 280px);
 }
 
 .side-chat-gears select:disabled {

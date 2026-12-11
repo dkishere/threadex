@@ -236,7 +236,7 @@ export function TurnGrillPanel({ sessionId, turnId, mainBusy, composerDisabled, 
     aria-label={copyState === "copied" ? "Agent response copied" : copyState === "error" ? "Could not copy agent response" : "Copy last agent response"}
     onClick={(event) => void copyFinalResponse(event)}><Copy aria-hidden="true" /></button>{!review && !started && <button
     className="message-action-icon" type="button" title="Grill with Luna Max; long turns use Sol XHigh" aria-label="Grill agent"
-    disabled={locked || mainBusy} onClick={() => void act("start")}><Flame aria-hidden="true" /></button>}</div>;
+    disabled={locked} onClick={() => void act("start")}><Flame aria-hidden="true" /></button>}</div>;
   if (!review && !started) return <>{actions}{error && <p role="alert">{error}</p>}</>;
 
   return <>{actions}<section className="turn-grill" data-automatic={review?.automatic || undefined} data-await-ack={grillAwaitingAck(review) || undefined} aria-label={review?.automatic ? "Auto Grill review" : "Grill review"} aria-busy={locked}>
@@ -265,7 +265,7 @@ export function TurnGrillPanel({ sessionId, turnId, mainBusy, composerDisabled, 
         try { accept(await loadTurnGrill(url, { fresh: true })); setError(""); } catch (err) { setError(String(err)); }
       }}>Reload review</button>
       {review?.status === "error" && review.request && (review.request.action !== "followup" || canFollowUp) && <button type="button" disabled={locked} onClick={() => void act(review.request!.action, review.request!.prompt)}>Retry</button>}
-      {!review && started && <button type="button" disabled={locked || mainBusy} onClick={() => void act("start")}>Retry Grill</button>}</div>
+      {!review && started && <button type="button" disabled={locked} onClick={() => void act("start")}>Retry Grill</button>}</div>
     </div>}
 
     {locked && <div className="grill-progress" role="status"><Loader2 className="spin" size={14} aria-hidden="true" />{loading ? "Loading review…" : activity}</div>}

@@ -17,7 +17,7 @@ import { sessionMentionUserPrompt } from "./sessionActorMentions";
 import { ACTOR_DELEGATION_TOOLS, ACTOR_REGISTRY_TOOLS, NATIVE_CHILD_DELEGATION_ERROR } from "./domainActorTools";
 import { actorReorganizationDelta } from "./domainActorReorganization";
 import { actorRoutingMetrics } from "./domainActorRoutingMetrics";
-import { CROSS_WORKSPACE_ACTOR_DENIED, taskUserMessages, userMessageNamesActor, userMessageNamesWorkspace } from "./crossWorkspaceActors";
+import { taskUserMessages } from "./crossWorkspaceActors";
 import type { ActorRoom, DomainActor } from "../domainActors";
 import { userMidTurnMessages } from "./turnGrill";
 
@@ -70,14 +70,17 @@ export function createDomainActorRouter(service: DomainActorService, actors: Dom
     }) };
   }));
   router.get("/:workspaceId/room", route(async req => {
-    const room = await service.getRoom(req.params.workspaceId);
+    const { room } = await service.getProjectActorRoom(req.params.workspaceId);
     // A group chat is partitioned here, never by filtering the full room in the client.
     return actorRoomClientView(typeof req.query.chat === "string" && req.query.chat ? actorRoomForChat(room, req.query.chat) : room);
   }));
-  router.get("/:workspaceId/actors", route(async req => ({ actors: (await service.listActors(req.params.workspaceId)).map(actorPermissionView) })));
+  router.get("/:workspaceId/actors", route(async req => {
+    const { room } = await service.getProjectActorRoom(req.params.workspaceId);
+    return { actors: room.actors.map(actorPermissionView) };
+  }));
   router.get("/:workspaceId/actors/summary", route(async req => {
     // getRoom applies overdue blocker escalation before the summary lists active blockers.
-    const room = await service.getRoom(req.params.workspaceId);
+    const { room, projects } = await service.getProjectActorRoom(req.params.workspaceId);
     const runningSessions = await service.runningSessions(req.params.workspaceId);
     const sessionIds = new Set([
       ...actorSummaryBlockers(room).map(blocker => blocker.taskSessionId),
@@ -85,7 +88,7 @@ export function createDomainActorRouter(service: DomainActorService, actors: Dom
     ]);
     const titles = new Map<string, string | undefined>();
     for (const sessionId of sessionIds) titles.set(sessionId, (await sessions.getSession(sessionId))?.title);
-    return actorSummary(room, runningSessions, titles, await service.listProjects(req.params.workspaceId));
+    return actorSummary(room, runningSessions, titles, projects);
   }));
   router.post("/:workspaceId/actors/:actorId/conclusions/:conclusionId/ack", route(async req =>
     actorRoomClientView(await actors.acknowledgeConclusion(req.params.workspaceId, req.params.actorId, req.params.conclusionId))));
@@ -107,6 +110,8 @@ export function createDomainActorRouter(service: DomainActorService, actors: Dom
   // server-validated @mention and Pick owner routes; never by a request body.
   router.post("/:workspaceId/requests", route(req => service.submit({ ...req.body, crossWorkspaceOrigin: undefined, sessionOrigin: undefined, sessionTarget: undefined, workspaceId: req.params.workspaceId })));
   router.post("/:workspaceId/requests/:requestId/stop", route(async req => ({ round: await service.stopRequest(req.params.workspaceId, req.params.requestId) })));
+  router.post("/:workspaceId/rounds/:roundId/retry-session-launch", route(req =>
+    service.retrySessionTakeoverLaunch(req.params.workspaceId, req.params.roundId)));
   router.post("/:workspaceId/rounds/:roundId/replies/:actorId/stop", route(req =>
     service.stopReply(req.params.workspaceId, req.params.roundId, req.params.actorId)));
   router.post("/:workspaceId/rounds/:roundId/replies/:actorId/retry", route(req =>
@@ -117,15 +122,13 @@ export function createDomainActorRouter(service: DomainActorService, actors: Dom
   router.post("/:workspaceId/blockers/:blockerId/action", route(req => service.userBlockerAction({ workspaceId: req.params.workspaceId,
     blockerId: req.params.blockerId, action: req.body?.action, note: req.body?.note, proposalId: req.body?.proposalId })));
   /** The caller of a registry action: an actor task, or an ordinary task without an actor binding. */
-  type RegistryCaller = { workspaceId: string; room: ActorRoom; model?: string | null; self?: DomainActor;
-    /** Every user message of this task; only these open another workspace. */
-    userMessage: () => Promise<string> };
-  /** Another workspace chosen with workspaceId; undefined means the caller's own. */
+  type RegistryCaller = { workspaceId: string; room: ActorRoom; model?: string | null; self?: DomainActor };
+  /** Another workspace chosen with workspaceId; undefined means the caller's own. Every existing workspace is reachable. */
   const requestedOtherWorkspace = async (caller: RegistryCaller, workspaceId: unknown) => {
     if (workspaceId !== undefined && typeof workspaceId !== "string") throw new Error("Choose a workspace ID.");
     if (workspaceId === undefined || workspaceId === caller.workspaceId) return undefined;
     const workspace = await sessions.getWorkspace(workspaceId);
-    if (!workspace) throw new Error(CROSS_WORKSPACE_ACTOR_DENIED);
+    if (!workspace) throw new Error("Workspace not found.");
     return workspace;
   };
   const listActors = async (caller: RegistryCaller, body: any) => {
@@ -137,15 +140,11 @@ export function createDomainActorRouter(service: DomainActorService, actors: Dom
     let roster: Array<{ actor: DomainActor; workspace?: { id: string; name: string } }> = caller.room.actors.map(actor => ({ actor }));
     if (crossWorkspaceId || body.allWorkspaces === true) {
       if (crossWorkspaceId && body.allWorkspaces === true) throw new Error("Choose a workspace ID or allWorkspaces, not both.");
-      const message = await caller.userMessage();
       const workspaces = (await sessions.listWorkspaces()).filter(workspace => crossWorkspaceId ? workspace.id === crossWorkspaceId : workspace.id !== caller.workspaceId);
+      if (crossWorkspaceId && !workspaces.length) throw new Error("Workspace not found.");
       roster = [];
-      for (const workspace of workspaces) {
-        const named = userMessageNamesWorkspace(message, workspace);
-        for (const actor of (await actors.getRoom(workspace.id)).actors)
-          if (named || userMessageNamesActor(message, actor)) roster.push({ actor, workspace: { id: workspace.id, name: workspace.name } });
-      }
-      if (!roster.length) throw new Error(CROSS_WORKSPACE_ACTOR_DENIED);
+      for (const workspace of workspaces)
+        for (const actor of (await actors.getRoom(workspace.id)).actors) roster.push({ actor, workspace: { id: workspace.id, name: workspace.name } });
     }
     const page = { actors: roster.slice(offset, offset + limit).map(({ actor: candidate, workspace }) => ({ type: "worker", id: candidate.id, name: candidate.name,
       parentActorId: candidate.parentActorId, rootActorId: candidate.rootActorId, roleSummary: actorMemorySlice(candidate.memory.roleSummary, 0, 256).text,
@@ -168,10 +167,6 @@ export function createDomainActorRouter(service: DomainActorService, actors: Dom
     if (body.actorId === undefined && (workspace || !caller.self)) throw new Error("Choose an actor with actorId.");
     const target = body.actorId === undefined ? caller.self : (workspace ? await actors.getRoom(workspace.id) : caller.room).actors.find(candidate => candidate.id === body.actorId);
     if (!target) throw new Error(workspace ? "Actor not found in that workspace." : "Actor not found in this workspace.");
-    if (workspace) {
-      const message = await caller.userMessage();
-      if (!userMessageNamesWorkspace(message, workspace) && !userMessageNamesActor(message, target)) throw new Error(CROSS_WORKSPACE_ACTOR_DENIED);
-    }
     const budget = actorInputBudget(await actorModelContextWindow(sessions, caller.model ?? undefined));
     let bytes = Math.min(body.bytes ?? 4096, budget - 512);
     if (bytes < 1) throw new Error("No context admission budget remains for memory reads.");
@@ -187,8 +182,6 @@ export function createDomainActorRouter(service: DomainActorService, actors: Dom
   };
   const createRootActor = async (caller: RegistryCaller, body: any) => {
     const workspace = await requestedOtherWorkspace(caller, body.workspaceId);
-    // Creating in another workspace needs the user to name that workspace itself; naming one of its actors is not enough.
-    if (workspace && !userMessageNamesWorkspace(await caller.userMessage(), workspace)) throw new Error(CROSS_WORKSPACE_ACTOR_DENIED);
     // An actor inherits its creator's model permissions; a task without an actor gives only the chosen model.
     return service.createActor(workspace?.id ?? caller.workspaceId, { name: body.name, model: body.model, parentActorId: null, memory: body.memory,
       allowedModelTiers: caller.self ? actorAllowedModelTiers(caller.self) : null });
@@ -243,12 +236,8 @@ export function createDomainActorRouter(service: DomainActorService, actors: Dom
     };
     if (!binding || !execution || !actor) {
       if (host || childWorkItemId || !ACTOR_REGISTRY_TOOLS.some(tool => tool.name === req.body.action)) throw new Error("Session has no system-owned actor binding.");
-      // An ordinary task reads the registry, and reaches another workspace only as its own user messages name it.
-      return registryAction({ workspaceId: session.workspaceId, room, model: turn.model, userMessage: async () => {
-        const { priorUserPrompts, currentTurnUserMessages } = await sessionUserMessages();
-        const current = userPrompt(turn);
-        return [...priorUserPrompts, ...currentTurnUserMessages, ...(current ? [current] : [])].join("\n\n");
-      } }, req.body);
+      // An ordinary task reads the registry of its own or any other workspace.
+      return registryAction({ workspaceId: session.workspaceId, room, model: turn.model }, req.body);
     }
     if (typeof req.body.action === "string" && req.body.action.startsWith("consultant_")) {
       if (!consultants) throw new Error("Consultant service is unavailable.");
@@ -294,14 +283,13 @@ export function createDomainActorRouter(service: DomainActorService, actors: Dom
     if (workspaceScoped && (req.body.workspaceId !== undefined && typeof req.body.workspaceId !== "string" || req.body.allWorkspaces !== undefined && typeof req.body.allWorkspaces !== "boolean"))
       throw new Error("Choose a workspace ID, or allWorkspaces true.");
     const crossWorkspaceId = workspaceScoped && typeof req.body.workspaceId === "string" && req.body.workspaceId !== session.workspaceId ? req.body.workspaceId : undefined;
-    // Another workspace's actors are reachable only for the actors or workspaces the user named in one of this task's own messages.
+    // A cross-workspace handoff carries the user's own messages of this task as the target round's request.
     const crossWorkspaceMessages = async () => {
       const { priorTurns, approvals, steers } = await readUserMessageHistory();
       return taskUserMessages(room, binding, execution, session.id, [...priorTurns, turn], approvals, steers);
     };
-    const crossWorkspaceMessage = async () => (await crossWorkspaceMessages()).map(message => message.text).join("\n\n");
     if (["actor_list", "actor_read_memory", "actor_create_root"].includes(req.body.action)) return registryAction({ workspaceId: session.workspaceId, room,
-      model: execution.model, self: actor, userMessage: crossWorkspaceMessage }, req.body, Boolean(child));
+      model: execution.model, self: actor }, req.body, Boolean(child));
     if (req.body.action === "actor_reorganize") {
       const { reorganization, dryRun } = await service.reorganizeActorsAsActor({ workspaceId: session.workspaceId, workItemId: binding.id, actorId: actor.id,
         sessionId: session.id, turnId: turn.id, body: req.body, ...await sessionUserMessages(), currentUserPrompt: userPrompt(turn) });
@@ -314,18 +302,17 @@ export function createDomainActorRouter(service: DomainActorService, actors: Dom
       if (req.body.sessionId === session.id) throw new Error("Prompt another session; use the final response for this one.");
       const target = await sessions.getSession(req.body.sessionId);
       if (!target) throw new Error("Target session not found.");
-      // Another workspace's session is reachable only when one of the user's own messages in this task names it.
-      if (target.workspaceId !== session.workspaceId && !(await crossWorkspaceMessage()).includes(target.id)) throw new Error(CROSS_WORKSPACE_ACTOR_DENIED);
-      // No Decision gate: the tool description asks the actor to prompt another session only on the user's instruction.
+      // A session of any workspace is reachable. No Decision gate: the tool description asks the actor to prompt another session only on the user's instruction.
       return { authorized: true, sessionId: target.id, workspaceId: target.workspaceId };
     }
     if (req.body.action === "actor_assign_many" || req.body.action === "actor_handoff") {
       if (crossWorkspaceId) {
         if (req.body.mode !== undefined && req.body.mode !== "session") throw new Error("A cross-workspace handoff runs as a separate task in the target workspace; omit mode or use \"session\".");
         const workspace = await sessions.getWorkspace(crossWorkspaceId);
-        const target = workspace ? (await actors.getRoom(workspace.id)).actors.find(candidate => candidate.id === req.body.executorActorId) : undefined;
+        if (!workspace) throw new Error("Workspace not found.");
+        const target = (await actors.getRoom(workspace.id)).actors.find(candidate => candidate.id === req.body.executorActorId);
+        if (!target) throw new Error("Actor not found in that workspace.");
         const userMessages = await crossWorkspaceMessages();
-        if (!workspace || !target || !userMessages.some(({ text }) => userMessageNamesWorkspace(text, workspace) || userMessageNamesActor(text, target))) throw new Error(CROSS_WORKSPACE_ACTOR_DENIED);
         const sourceWorkspace = await sessions.getWorkspace(session.workspaceId);
         return service.handoffAcrossWorkspaces({ workspaceId: session.workspaceId, workspaceName: sourceWorkspace?.name ?? session.workspaceId,
           workItemId: binding.id, sourceActorId: actor.id, sourceSessionId: session.id, sourceTurnId: turn.id, userMessages,
@@ -336,7 +323,7 @@ export function createDomainActorRouter(service: DomainActorService, actors: Dom
         workItemId: binding.id, sourceActorId: actor.id, sourceSessionId: session.id, sourceTurnId: turn.id,
         priorUserPrompts, currentUserPrompt: userPrompt(turn), currentTurnUserMessages, requestId: req.body.requestId,
         ...(req.body.action === "actor_handoff"
-          ? { tasks: [{ executorActorId: req.body.executorActorId, task: req.body.task }], kind: "handoff" as const, mode: req.body.mode }
+          ? { tasks: [{ executorActorId: req.body.executorActorId, task: req.body.task }], kind: "handoff" as const, mode: req.body.mode, sourceTurnModel: turn.model }
           : { tasks: req.body.tasks }) });
       if (result.inPlaceTurnId !== turn.id) return result;
       // An in-place hosted child is started by this turn now: hand back its canonical brief, as a split host's context would.

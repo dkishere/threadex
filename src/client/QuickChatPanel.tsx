@@ -55,10 +55,19 @@ export function QuickChatPanel({ active }: { active: boolean }) {
     if (active && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [active, selected, pending, sending]);
 
+  const sendingReason = sending ? "A Quick Chat message is being sent." : undefined;
+  const connectionDisabledReason = sendingReason ?? (loading ? "Wait for the Quick Chat connection to load." : undefined);
+  const accountRequiredReason = !accountId ? "Select a Quick Chat account." : undefined;
+  const sessionDisabledReason = connectionDisabledReason
+    ?? (sessionsLoading ? "Wait for the Quick Chat sessions to load." : undefined) ?? accountRequiredReason;
+  const sendDisabledReason = sessionDisabledReason
+    ?? (selected?.interrupted ? "This session was interrupted. Start a new chat to continue."
+      : !model ? "Select a Quick Chat model." : !input.trim() ? "Enter a message." : undefined);
+
   async function submit(event?: FormEvent) {
     event?.preventDefault();
     const prompt = input.trim();
-    if (!prompt || sending || loading || sessionsLoading || !accountId || !model || selected?.interrupted) return;
+    if (sendDisabledReason) return;
     setSending(true);
     setPending(prompt);
     setError("");
@@ -81,16 +90,16 @@ export function QuickChatPanel({ active }: { active: boolean }) {
 
   return <aside className="side-chat-panel quick-chat-panel" aria-label="Quick Chat">
     <div className="quick-chat-selectors">
-      <label>Account<select aria-label="Quick Chat account" value={accountId} disabled={loading || sending} onChange={event => { setAccountId(event.target.value); setInput(""); }}>
+      <label>Account<select aria-label="Quick Chat account" value={accountId} disabled={Boolean(connectionDisabledReason)} title={connectionDisabledReason} onChange={event => { setAccountId(event.target.value); setInput(""); }}>
         {!status.accounts.length && <option value="">No connected account</option>}
         {status.accounts.map(account => <option key={account.id} value={account.id}>{account.label}</option>)}
       </select></label>
-      <label>Session<select aria-label="Quick Chat session" value={sessionId} disabled={loading || sessionsLoading || sending || !accountId} onChange={event => { setSessionId(event.target.value); setInput(""); }}>
+      <label>Session<select aria-label="Quick Chat session" value={sessionId} disabled={Boolean(sessionDisabledReason)} title={sessionDisabledReason} onChange={event => { setSessionId(event.target.value); setInput(""); }}>
         <option value="">New chat</option>
         {sessions.map(session => <option key={session.id} value={session.id}>{session.title}</option>)}
       </select></label>
-      <button className="composer-icon" type="button" aria-label="New quick chat" disabled={sending || !accountId} onClick={() => { setSessionId(""); setInput(""); setError(""); }}><Plus /></button>
-      <button className="composer-icon" type="button" aria-label="Refresh Quick Chat connection" disabled={sending || loading} onClick={() => setRevision(value => value + 1)}><RefreshCw className={loading ? "spin" : undefined} /></button>
+      <button className="composer-icon" type="button" aria-label="New quick chat" disabled={sending || !accountId} title={sendingReason ?? accountRequiredReason ?? "New quick chat"} onClick={() => { setSessionId(""); setInput(""); setError(""); }}><Plus /></button>
+      <button className="composer-icon" type="button" aria-label="Refresh Quick Chat connection" disabled={Boolean(connectionDisabledReason)} title={connectionDisabledReason ?? "Refresh Quick Chat connection"} onClick={() => setRevision(value => value + 1)}><RefreshCw className={loading ? "spin" : undefined} /></button>
     </div>
     <div ref={scrollRef} className="side-chat-messages messages" aria-live="polite">
       {!selected && !pending && <div className="side-chat-empty"><MessageCircle /><strong>Quick Chat</strong><span>Start a conversation or select a previous session.</span></div>}
@@ -101,9 +110,11 @@ export function QuickChatPanel({ active }: { active: boolean }) {
       {error && <div className="side-chat-error" role="alert">{error}</div>}
     </div>
     <form className="side-chat-composer" onSubmit={event => void submit(event)}><ComposerFrame>
-      <aside className="composer-gears quick-chat-gears" aria-label="ChatGPT model options">
+      <ComposerSurface><InlineLinkComposer value={input} links={[]} placeholder="Message ChatGPT…" onChange={setInput} onPasteLink={() => null} onRemoveLink={() => undefined} onOpenLink={() => undefined} onUnhandledPaste={() => undefined} onBlur={() => undefined}
+        onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit(); } }} />
+        <ComposerToolbar modelControls={<aside className="composer-gears quick-chat-gears" aria-label="ChatGPT model options">
         <div className="composer-gear-radios" role="radiogroup" aria-label="ChatGPT model">
-          {status.models.map(option => <label className="composer-gear-radio" key={option.id} data-active={model === option.id ? "true" : undefined} title={option.label} onClick={event => {
+          {status.models.map(option => <label className="composer-gear-radio" key={option.id} data-active={model === option.id ? "true" : undefined} title={connectionDisabledReason ?? option.label} onClick={event => {
             if (sending || loading) return;
             if (event.target instanceof HTMLInputElement) return;
             const editor = event.currentTarget.closest(".composer-layout")?.querySelector(".composer-editor");
@@ -111,14 +122,13 @@ export function QuickChatPanel({ active }: { active: boolean }) {
             event.preventDefault();
             setModel(option.id);
           }}>
-            <input type="radio" name="quick-chat-model" value={option.id} checked={model === option.id} disabled={sending || loading} onChange={() => setModel(option.id)} /><span>{option.label}</span>
+            <input type="radio" name="quick-chat-model" value={option.id} checked={model === option.id} disabled={Boolean(connectionDisabledReason)} title={connectionDisabledReason} onChange={() => setModel(option.id)} /><span>{option.label}</span>
           </label>)}
         </div>
-      </aside>
-      <ComposerSurface><InlineLinkComposer value={input} links={[]} placeholder="Message ChatGPT…" onChange={setInput} onPasteLink={() => null} onRemoveLink={() => undefined} onOpenLink={() => undefined} onUnhandledPaste={() => undefined} onBlur={() => undefined}
-        onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit(); } }} />
-        <ComposerToolbar><span className="composer-fill" /><button type="button" className="composer-icon" aria-label="Clear quick chat draft" disabled={sending || !input} onClick={() => setInput("")}><X /></button>
-          <button type="submit" className="send-button" aria-label="Send quick chat" disabled={sending || loading || sessionsLoading || !input.trim() || !accountId || !model || selected?.interrupted}>{sending ? <Loader2 className="spin" /> : <Send />}</button>
+        </aside>}><span className="composer-fill" /><button type="button" className="composer-icon" aria-label="Clear quick chat draft" disabled={sending || !input}
+          title={sending ? "A Quick Chat message is being sent." : input ? "Clear quick chat draft" : "There is no draft to clear."} onClick={() => setInput("")}><X /></button>
+          <button type="submit" className="send-button" aria-label="Send quick chat" disabled={Boolean(sendDisabledReason)}
+            title={sendDisabledReason ?? "Send quick chat"}>{sending ? <Loader2 className="spin" /> : <Send />}</button>
         </ComposerToolbar>
       </ComposerSurface>
     </ComposerFrame></form>

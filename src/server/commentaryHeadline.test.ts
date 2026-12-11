@@ -282,6 +282,7 @@ test("model correction receives validation feedback with one retry", async (t) =
     assert.match(worker.options.baseInstructions, /issues\[\], solutions\[\]\.solution and blockers\[\]\.blocker/);
     assert.match(worker.options.baseInstructions, /English update requires English in all four fields/);
     assert.match(worker.options.baseInstructions, /compare extracts by meaning/);
+    assert.match(worker.options.baseInstructions, /left for the user to decide or approve.*is a pending item, not a blocker: keep it as an issue without a blocker/);
     assert.doesNotMatch(worker.options.baseInstructions, /完整比對/);
 
     requests.length = 0;

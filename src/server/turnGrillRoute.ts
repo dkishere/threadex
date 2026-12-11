@@ -1,5 +1,5 @@
 import type { RequestHandler } from "express";
-import { isClaudeModel } from "../modelCatalog";
+import { isAgyModel, isClaudeModel, isKiroModel, modelProvider } from "../modelCatalog";
 import { buildTurnGrillMidTurnInputs, buildTurnGrillPrompt, buildTurnGrillSessionContext, grillTurn, isLongTurnGrill, turnGrillEffort, turnGrillModel } from "./turnGrill";
 import type { HelperModels } from "./helperModelSettings";
 import { detectConversationLanguage } from "./conversationLanguage";
@@ -172,6 +172,12 @@ export function createTurnGrillHandler({ sessionStore, serverUrl, recordUsage, r
       const claudeConfigDir = isClaudeModel(model)
         ? (await sessionStore.resolveClaudeAccount({ workspaceId: session.workspaceId, sessionId: session.id }))?.configDir ?? null
         : null;
+      const agyConfigDir = isAgyModel(model)
+        ? (await sessionStore.resolveAgyAccount?.({ workspaceId: session.workspaceId, sessionId: session.id }))?.configDir ?? null
+        : null;
+      const kiroConfigDir = isKiroModel(model)
+        ? (await sessionStore.resolveKiroAccount?.({ workspaceId: session.workspaceId, sessionId: session.id }))?.configDir ?? null
+        : null;
       // The griller has no deadline. Its journal and checkpointed event count
       // show that a long review is still alive.
       const log = runLog = new RoundtableRunLog(grillLogDir(logDir), { sessionId, turnId, model, effort: turnGrillEffort(longTurn) });
@@ -187,7 +193,7 @@ export function createTurnGrillHandler({ sessionStore, serverUrl, recordUsage, r
       };
       checkpoint();
       let lastCheckpoint = Date.now();
-      const result = await runGrill(workspace.codexHome, prompt, session, serverUrl, sessionTurns.length, turn.id, longTurn, { model, claudeConfigDir,
+      const result = await runGrill(workspace.codexHome, prompt, session, serverUrl, sessionTurns.length, turn.id, longTurn, { model, claudeConfigDir, agyConfigDir, kiroConfigDir,
         onEvent: (provider, event) => {
           log.providerEvent(provider, event);
           if (Date.now() - lastCheckpoint < ACTIVITY_CHECKPOINT_MS) return;
@@ -199,8 +205,8 @@ export function createTurnGrillHandler({ sessionStore, serverUrl, recordUsage, r
       await recordUsage({
         id: `background:turn_grill:${crypto.randomUUID()}`,
         task: "session_question", source: "app_server", workspaceId: workspace.id,
-        // Claude usage is not attributable to a Codex account.
-        sessionId: session.id, accountId: isClaudeModel(model) ? null : session.accountId, model,
+        // Claude and Antigravity usage is not attributable to a Codex account.
+        sessionId: session.id, accountId: modelProvider(model) !== "codex" ? null : session.accountId, model,
         usage: normalizeModelTokenUsage(result.usage)
       });
       const returned = parseGrillIssues(JSON.parse(result.responseText.trim()));

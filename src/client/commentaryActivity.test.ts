@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { LiveItem, StructuredComment } from "./appTypes.js";
-import { attachCommentaryActivities, commentaryActivityCounts, commentaryTypeForActivities } from "./commentaryActivity.js";
+import { attachCommentaryActivities, commentaryActivityCounts, commentaryItemTimestamp, commentaryTypeForActivities } from "./commentaryActivity.js";
 import { latestTurnIssueTracker, TurnIssueTracker } from "./sessionHelpers01.js";
 import { createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -230,4 +230,18 @@ test("turn issue tracker accumulates delta comments and their later solutions", 
 
 test("preserves a generated edit type without activities", () => {
   assert.equal(commentaryTypeForActivities("edit", []), "edit");
+});
+
+test("commentaryItemTimestamp prefers stored time, falls back to first-seen time and skips invalid values", () => {
+  assert.equal(commentaryItemTimestamp({ sortCreated: "2026-11-26T13:46:33Z", receivedAt: "2026-11-26T14:00:00Z" }), "2026-11-26T13:46:33.000Z");
+  // DuckDB TIMESTAMPTZ cast shapes stored in sortCreated.
+  assert.equal(commentaryItemTimestamp({ sortCreated: "2026-11-26 13:46:33.123+00" }), "2026-11-26T13:46:33.123Z");
+  assert.equal(commentaryItemTimestamp({ sortCreated: "2026-11-26 21:46:33+08" }), "2026-11-26T13:46:33.000Z");
+  assert.equal(commentaryItemTimestamp({ sortCreated: "2026-11-26T13:46:33.123456+00:00" }), "2026-11-26T13:46:33.123Z");
+  assert.equal(commentaryItemTimestamp({ sortCreated: "2026-11-26 13:46:33Z" }), "2026-11-26T13:46:33.000Z");
+  assert.equal(commentaryItemTimestamp({ receivedAt: "2026-11-26T14:00:00Z" }), "2026-11-26T14:00:00.000Z");
+  assert.equal(commentaryItemTimestamp({ sortCreated: "not a date", receivedAt: "2026-11-26T14:00:00Z" }), "2026-11-26T14:00:00.000Z");
+  assert.equal(commentaryItemTimestamp({ sortCreated: "", receivedAt: "" }), null);
+  assert.equal(commentaryItemTimestamp({ sortCreated: "garbage" }), null);
+  assert.equal(commentaryItemTimestamp({}), null);
 });

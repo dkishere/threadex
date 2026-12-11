@@ -25,7 +25,7 @@ import { AttachmentList, formatBytes, nextPastedTextFileName, normalizeStoredUse
 import { browserBridgeContextAttachmentName, parseBrowserBridgeContext } from "./browserBridgeContext";
 import { ResponseAnnotationList, annotationLabel } from "./ResponseAnnotationList";
 import { stepMarkerFromText } from "./transcriptSteps";
-import { attachCommentaryActivities, commentaryActivityCounts, commentaryTypeForActivities } from "./commentaryActivity";
+import { attachCommentaryActivities, commentaryActivityCounts, commentaryItemTimestamp, commentaryTypeForActivities } from "./commentaryActivity";
 import { isExactRootSubagentActivity, visibleSubagentAgents } from "./subagentTranscript";
 import { fetchSubagentTranscript } from "./subagentTranscriptClient";
 import { findAssistantMessageId, findUserMessageForTurn, groupSessionsByBaseDir, moveQueuedPromptInList, moveQueuedPromptToTarget, pendingAssistantMessages, promoteQueuedPromptToSteer, reorderPendingTurnMessages, toSessionPageState } from "./sessionUtils";
@@ -48,6 +48,7 @@ import * as sessionHelpers03 from "./sessionHelpers03";
 import * as sessionHelpers04 from "./sessionHelpers04";
 import { ThreadexShell } from "./ThreadexShell";
 import { openProjectFiles } from "./ProjectFilesViewer";
+import { RevealInFileManagerButton } from "./RevealInFileManagerButton";
 import { serializeTurnIssueCopy } from "./turnIssueCopy";
 const FileAnnotationComposerContext = createContext(null);
 function setsEqual(left, right) {
@@ -131,7 +132,7 @@ function timelineAnchorId(messageId, entryId) { return sessionHelpers01.timeline
 function compactTimelineEntries(segments) { return sessionHelpers01.compactTimelineEntries({ compactLiveItemGroup }, segments); }
 function removeLastTextSegment(segments) { return sessionHelpers01.removeLastTextSegment({  }, segments); }
 const ActionGroup = memo(function ActionGroup({ id, groupType, items, sessionId }) { return sessionHelpers01.ActionGroup({ ChevronRight, FileEditIcon, LiveEvent, Search, TerminalSquare, UserPlus, _jsx, _jsxs, actionGroupTitle }, { id, groupType, items, sessionId }); }, (previous, next) => previous.id === next.id && previous.groupType === next.groupType && previous.sessionId === next.sessionId && sameTimelineItems(previous.items, next.items));
-function SteerEvent({ id, text, attachments, forcePlan }) { return sessionHelpers01.SteerEvent({ AttachmentList, MarkdownContent, User, _jsx, _jsxs }, { id, text, attachments, forcePlan }); }
+function SteerEvent({ id, text, attachments, forcePlan, origin, pending }) { return sessionHelpers01.SteerEvent({ AttachmentList, MarkdownContent, User, _jsx, _jsxs }, { id, text, attachments, forcePlan, origin, pending }); }
 function isCommandLiveItem(item) { return sessionHelpers01.isCommandLiveItem({  }, item); }
 function compactLiveItemGroup(item) { return sessionHelpers01.compactLiveItemGroup({ isCommandLiveItem }, item); }
 function actionGroupTitle(items, groupType) { return sessionHelpers01.actionGroupTitle({ collectFileChanges, subagentNames }, items, groupType); }
@@ -152,10 +153,10 @@ function serverPrefixBlocks(startupSnapshot, developerInstructions, showStartup 
 function extractServerProvidedBlocks(value) { return sessionHelpers02.extractServerProvidedBlocks({  }, value); }
 function serverPrefixMetadata(text, source) { return sessionHelpers02.serverPrefixMetadata({ isTodoMcpPromptText }, text, source); }
 function TurnChangeList({ changes, sessionId, turnId }) { return sessionHelpers02.TurnChangeList({ FileEditIcon, FileChangeList, Folder, openProjectFiles, _jsx, _jsxs }, { changes, sessionId, turnId }); }
-function FileChangeList({ changes }) { return sessionHelpers02.FileChangeList({ Copy, FileEditIcon, FileChangeDiffPopup, _Fragment, _jsx, _jsxs, compactFilePath, fileChangeLabel, fileChangeTone, useState }, { changes }); }
+function FileChangeList({ changes, sessionId }) { return sessionHelpers02.FileChangeList({ Copy, FileEditIcon, FileChangeDiffPopup, RevealInFileManagerButton, _Fragment, _jsx, _jsxs, compactFilePath, fileChangeLabel, fileChangeTone, useState }, { changes, sessionId }); }
 function hasVisibleTodoPlan(todo) { return sessionHelpers02.hasVisibleTodoPlan({  }, todo); }
 const LiveEvent = memo(function LiveEvent({ item, sessionId }) { return sessionHelpers02.LiveEvent({ ApprovalEvent, CheckSquare2, ChevronRight, Circle, DeferredDetails, FileChangeEvent, Loader2, MarkdownContent, MessageSquare, Shrink, StatusUpdateIndicator, StructuredCommentEvent, SubagentEvent, _jsx, _jsxs, commandStatus, fileChangeItemFromPatchCommand }, { item, sessionId }); });
-const StructuredCommentEvent = memo(function StructuredCommentEvent({ item, activities = [], id, sessionId }) { return sessionHelpers02.StructuredCommentEvent({ ChevronRight, DeferredDetails, FileEditIcon, LiveEvent, MarkdownContent, Search, TerminalSquare, _jsx, _jsxs, commentaryActivityCounts, commentaryTypeForActivities, structuredCommentIcon, structuredCommentType }, { item, activities, id, sessionId }); }, (previous, next) => previous.item === next.item && previous.id === next.id && previous.sessionId === next.sessionId && sameTimelineItems(previous.activities ?? [], next.activities ?? []));
+const StructuredCommentEvent = memo(function StructuredCommentEvent({ item, activities = [], id, sessionId }) { return sessionHelpers02.StructuredCommentEvent({ ChevronRight, DeferredDetails, FileEditIcon, LiveEvent, MarkdownContent, Search, TerminalSquare, _jsx, _jsxs, commentaryActivityCounts, commentaryItemTimestamp, commentaryTypeForActivities, formatMessageTimestamp, structuredCommentIcon, structuredCommentType }, { item, activities, id, sessionId }); }, (previous, next) => previous.item === next.item && previous.id === next.id && previous.sessionId === next.sessionId && sameTimelineItems(previous.activities ?? [], next.activities ?? []));
 function structuredCommentType(type) { return sessionHelpers02.structuredCommentType({  }, type); }
 function structuredCommentIcon(type) { return sessionHelpers02.structuredCommentIcon({ CheckCircle2, Hourglass, Lightbulb, MessageSquare, Pencil, Search, TriangleAlert }, type); }
 function StatusUpdateIndicator({ text, spinning = true, completedIcon }) { return sessionHelpers02.StatusUpdateIndicator({ CheckCircle2, Loader2, _jsx, _jsxs }, { text, spinning, completedIcon }); }
@@ -168,8 +169,8 @@ function subagentNames(item) { return sessionHelpers02.subagentNames({  }, item)
 function subagentToolLabel(tool) { return sessionHelpers02.subagentToolLabel({  }, tool); }
 function formatSubagentStatus(status) { return sessionHelpers02.formatSubagentStatus({  }, status); }
 function subagentStatusTone(status) { return sessionHelpers02.subagentStatusTone({  }, status); }
-function FileChangeEvent({ item }) { return sessionHelpers02.FileChangeEvent({ ChevronRight, FileChangeList, _Fragment, _jsx, _jsxs, summarizeFileChangeItem }, { item }); }
-function ApprovalEvent({ item, onDecisionSubmitted, compact = false }) { return sessionHelpers02.ApprovalEvent({ FileEditIcon, TerminalSquare, _jsx, _jsxs, approvalAvailableDecisions, approvalDecisionLabel, readRecord, readStringField, summarizeCommand, useState }, { item, onDecisionSubmitted, compact }); }
+function FileChangeEvent({ item, sessionId }) { return sessionHelpers02.FileChangeEvent({ ChevronRight, FileChangeList, _Fragment, _jsx, _jsxs, summarizeFileChangeItem }, { item, sessionId }); }
+function ApprovalEvent({ item, onDecisionSubmitted, compact = false, timeline = false }) { return sessionHelpers02.ApprovalEvent({ FileEditIcon, TerminalSquare, _jsx, _jsxs, approvalAvailableDecisions, approvalDecisionLabel, readRecord, readStringField, summarizeCommand, useState }, { item, onDecisionSubmitted, compact, timeline }); }
 function FileChangeDiffPopup({ change, onClose }) { return sessionHelpers02.FileChangeDiffPopup({ FileAnnotationComposerContext, MonacoDiffEditor, X, _jsx, _jsxs, buildDiffTextPair, fileChangeLabel, fileChangeTone, getFileName, hasChangeText, useContext, useEffect, useMemo, useState }, { change, onClose }); }
 function fileChangeItemFromPatchCommand(item) { return sessionHelpers02.fileChangeItemFromPatchCommand({ parseApplyPatchChanges }, item); }
 function parseApplyPatchChanges(command) { return sessionHelpers02.parseApplyPatchChanges({ applyPatchLinesToTextPair, readApplyPatchBody }, command); }

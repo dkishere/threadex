@@ -122,6 +122,20 @@ test("main's agent can spawn a worker during its first turn, seeded by the brief
   }
 });
 
+test("Managed Concurrent resolves the worker's effort and preserves explicit settings and retry receipts", async () => {
+  const running = { id: "managed", status: "running", requestMetadata: { managedMode: true } } as const;
+  const fixture = forkStore({ threadId: "codex-thread", turns: [running] });
+  const service = new CollaborationService(fixture.store, "http://unused", () => []);
+  const input = { task: "Investigate the unresolved boundary bug", origin: "agent", spawnTurnId: running.id, model: "gpt-6.1-terra" };
+  const automatic = { ...input, requestId: "deep", workloadKind: "deep_reasoning" };
+  const worker = await service.fork("main", automatic);
+  assert.equal(worker.effort, "max");
+  assert.equal((await service.fork("main", automatic)).sessionId, worker.sessionId);
+  await assert.rejects(service.fork("main", { ...automatic, workloadKind: "mechanical" }), /already belongs/);
+  assert.equal((await service.fork("main", { ...input, requestId: "ordinary" })).effort, "xhigh");
+  assert.equal((await service.fork("main", { ...automatic, requestId: "explicit", modelReasoningEffort: "medium" })).effort, "medium");
+});
+
 function waitFixture() {
   const turns: Record<string, Array<Partial<SessionTurnRecord>>> = {
     main: [{ id: "main-turn", status: "running", sessionId: "main" }],
@@ -250,4 +264,22 @@ test("an actor coordination group neither makes a steered session a Concurrent w
   assert.equal((await service.view("actor-task", coordination.id))?.id, coordination.id, "steering still reaches it by ID");
   groups = [coordination, concurrent];
   assert.equal((await service.view("actor-task"))?.id, concurrent.id);
+});
+
+test("fork accepts cross-runtime AGY models, normalizes aliases, and guides on unknown models", async () => {
+  const fixture = forkStore({ threadId: "agy:source-thread", turns: sourceTurns });
+  const service = new CollaborationService(fixture.store, "http://unused", () => []);
+  const neon = await service.fork("main", { requestId: "agy-neon", task: "Design UI", model: "gemini-4-neon-high", origin: "agent", spawnTurnId: "t3" });
+  assert.equal(neon.model, "gemini-4-neon");
+  assert.equal(neon.fork, null);
+  const opus = await service.fork("main", { requestId: "claude-opus", task: "Design UI", model: "opus", origin: "agent", spawnTurnId: "t3" });
+  assert.equal(opus.model, "claude-opus-5-5");
+  assert.equal(opus.fork, null);
+  const astra = await service.fork("main", { requestId: "codex-astra", task: "Design UI", model: "gpt-6.2-astra", origin: "agent", spawnTurnId: "t3" });
+  assert.equal(astra.model, "gpt-6.2-astra");
+  assert.equal(astra.fork, null);
+  await assert.rejects(
+    service.fork("main", { requestId: "bad-model", task: "Design UI", model: "unknown-model-x" }),
+    /Unsupported Concurrent model "unknown-model-x".*help concurrent_spawn/
+  );
 });

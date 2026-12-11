@@ -79,6 +79,35 @@ export function commentaryActivityCounts(activities: TimelineActivity[]) {
   };
 }
 
+/**
+ * Time a commentary message was sent: the stored event time when loaded from
+ * history, else the client first-seen time for a live stream. Returns an ISO
+ * string, or null for missing or unparsable values so callers can skip
+ * rendering safely.
+ *
+ * Stored times come from DuckDB `TIMESTAMPTZ` casts such as
+ * `2026-11-26 14:30:12.123+00`; JavaScript only parses that form with the
+ * space intact and fails on the `T` form with a bare `+HH` offset.
+ */
+export function commentaryItemTimestamp(item: Pick<LiveItem, "sortCreated" | "receivedAt">): string | null {
+  for (const candidate of [item.sortCreated, item.receivedAt]) {
+    const parsed = parseStoredTimestamp(candidate);
+    if (parsed !== null) return new Date(parsed).toISOString();
+  }
+  return null;
+}
+
+function parseStoredTimestamp(value: unknown): number | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const trimmed = value.trim();
+  const withFullOffset = trimmed.replace(/([+-]\d{2})$/, "$1:00");
+  for (const candidate of [trimmed, withFullOffset, withFullOffset.replace(" ", "T")]) {
+    const parsed = Date.parse(candidate);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
 export function commentaryTypeForActivities(
   type: StructuredCommentType,
   _activities: TimelineActivity[]

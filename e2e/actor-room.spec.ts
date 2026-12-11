@@ -26,7 +26,8 @@ async function highlightToComposer(page: Page, selector: string) {
   });
   await page.getByRole("dialog", { name: "Send selected text to composer" }).getByRole("button", { name: "Send to composer", exact: true }).click();
 }
-async function fixture(page: Page, initialActors = [actor("product", "Product")], projectTest = false, actorId?: string) {
+async function fixture(page: Page, initialActors = [actor("product", "Product")], projectTest = false, actorId?: string,
+  followUp?: { sessionId: string; projectId: string }) {
   await page.route("**/api/workspaces/projects?*", route => {
     const workspaceId = new URL(route.request().url()).searchParams.get("workspaceId");
     return route.fulfill({ json: { workspaceId, projects: workspaceId === "actors-test"
@@ -86,6 +87,10 @@ async function fixture(page: Page, initialActors = [actor("product", "Product")]
   const query = new URLSearchParams();
   if (projectTest) query.set("project-test", "");
   if (actorId) query.set("actorId", actorId);
+  if (followUp) {
+    query.set("chat", followUp.projectId);
+    query.set("followUpSessionId", followUp.sessionId);
+  }
   // The group chat composer reads the consultant library for round table mode; tests that use it override this.
   await page.route("**/api/settings/roundtable-actors", route => route.fulfill({ json: { revision: 0, actors: [] } }));
   await page.goto(`/e2e/support/actor-room.html?${query}`);
@@ -93,6 +98,34 @@ async function fixture(page: Page, initialActors = [actor("product", "Product")]
   await expect(page.getByText("Loading actors…")).toHaveCount(0);
   return { room, calls, created, roundtables, roundtableCalls, failNextRoundtable: () => { failRoundtableOnce = true; }, failNextRequest: () => { rejectRequestOnce = true; }, conflictNextMemory: () => { conflictOnce = true; }, recoverNextLaunch: () => { recoverLaunch = true; } };
 }
+
+test("group follow-up keeps the @mention and posts the recipient to the original project", async ({ page }) => {
+  const sessionId = "tx_follow_up";
+  const requests: unknown[] = [];
+  await page.route(`**/api/sessions/${sessionId}/pick-owner`, route => {
+    if (route.request().method() === "GET") {
+      return route.fulfill({ json: { workspaceId: "actors-test", eligible: true, reason: null, projectId: "backend", projectName: "Backend", actorCount: 2, pending: null } });
+    }
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    return route.fulfill({ status: 202, json: { requestId: body.requestId, chatProjectId: "backend", projectName: "Backend" } });
+  });
+  const state = await fixture(page, [
+    { ...actor("product", "Product"), projectIds: ["backend"] },
+    { ...actor("review", "Review"), projectIds: ["backend"] }
+  ], false, undefined, { sessionId, projectId: "backend" });
+  await page.getByRole("button", { name: "Group follow-up: attach this session to the project group chat composer" }).click();
+  const input = page.getByRole("textbox", { name: "Message actors" });
+  const message = "@Product, continue the existing session.";
+  await input.fill(message);
+  await expect(page.locator(".actor-room-mention-preview")).toHaveCount(0);
+  const send = page.getByRole("button", { name: "Send group follow-up" });
+  await expect(send).toBeEnabled();
+  await send.click();
+  await expect(page.getByRole("group", { name: "Group follow-up session" })).toHaveCount(0);
+  expect(requests).toEqual([{ requestId: expect.stringMatching(/^pick_owner_/), message, workspaceId: "actors-test", chatProjectId: "backend", namedActorIds: ["product"] }]);
+  expect(state.calls).toEqual([]);
+});
 
 test("group reply Retry sends the current gear on every attempt", async ({ page }) => {
   const state = await fixture(page);
@@ -108,19 +141,53 @@ test("group reply Retry sends the current gear on every attempt", async ({ page 
   });
   await refreshRoom(page);
   const configure = page.getByRole("button", { name: "Configure model gears" });
+  const fastMode = page.getByRole("switch", { name: "Fast Mode" });
   for (const model of ["gpt-6.1-sol", "gpt-6-luna"]) {
     await configure.click();
     await page.getByRole("combobox", { name: "Gear 2 model", exact: true }).selectOption(model);
     await page.getByRole("combobox", { name: "Gear 2 effort", exact: true }).selectOption("high");
     await configure.click();
     await page.getByRole("radio", { name: /Gear 2/ }).locator("..").click();
+    const fastModeEnabled = model === "gpt-6.1-sol";
+    await fastMode.click();
     const retry = page.getByRole("button", { name: "Retry Product reply", exact: true });
     await retry.click();
     await expect.poll(() => retries.length).toBe(model === "gpt-6.1-sol" ? 1 : 2);
     await expect(retry).toBeEnabled();
-    expect(retries.at(-1)).toEqual({ responseProfile: { model, effort: "high" } });
+    expect(retries.at(-1)).toEqual({ responseProfile: { model, effort: "high", fastMode: fastModeEnabled } });
   }
   expect(saved.responseProfile.model).toBe("claude-sonnet-5-5");
+});
+
+test("Group Chat sends Fast for Codex replies and keeps the preference when switching providers", async ({ page }) => {
+  const state = await fixture(page);
+  const fastMode = page.getByRole("switch", { name: "Fast Mode" });
+  const configure = page.getByRole("button", { name: "Configure model gears" });
+  const send = async (message: string) => {
+    await page.getByRole("textbox", { name: "Message actors" }).fill(message);
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+  };
+  await expect(fastMode).not.toBeChecked();
+  await fastMode.press("Space");
+  await expect(fastMode).toBeChecked();
+  await send("Use Fast for the group reply");
+  await expect.poll(() => state.calls[0]?.responseProfile?.fastMode).toBe(true);
+  await page.reload();
+  await expect(fastMode).toBeChecked();
+  await configure.click();
+  await page.getByRole("combobox", { name: "Gear 2 model", exact: true }).selectOption("claude-sonnet-5-5");
+  await configure.click();
+  await expect(fastMode).toBeDisabled();
+  await send("Use Claude for this reply");
+  await expect.poll(() => state.calls[1]?.responseProfile).toMatchObject({ model: "claude-sonnet-5-5" });
+  expect(state.calls[1].responseProfile).not.toHaveProperty("fastMode");
+  await configure.click();
+  await page.getByRole("combobox", { name: "Gear 2 model", exact: true }).selectOption("gpt-6-luna");
+  await configure.click();
+  await expect(fastMode).toBeChecked();
+  await fastMode.click();
+  await send("Use standard speed");
+  await expect.poll(() => state.calls[2]?.responseProfile).toMatchObject({ model: "gpt-6-luna", fastMode: false });
 });
 
 for (const status of ["queued", "responding"] as const) test(`group chat ${status} reply Stop targets a round and actor, with retry and a usable narrow composer`, async ({ page }) => {
@@ -134,6 +201,12 @@ for (const status of ["queued", "responding"] as const) test(`group chat ${statu
   await page.setViewportSize({ width: 390, height: 844 });
   const input = page.getByRole("textbox", { name: "Message actors" });
   await input.fill("Draft survives chat Stop");
+  const toolbar = page.getByRole("form", { name: "Message actors" }).locator(".composer-toolbar-row");
+  await expect(toolbar).toHaveCSS("height", "41px");
+  await expect(toolbar.locator(".composer-gear-active-summary")).toBeVisible();
+  await expect(toolbar.getByRole("button", { name: "Configure model gears" })).toBeInViewport({ ratio: 1 });
+  await expect(toolbar.getByRole("button", { name: "Attach files" })).toBeInViewport({ ratio: 1 });
+  await expect(toolbar.getByRole("button", { name: "Send", exact: true })).toBeInViewport({ ratio: 1 });
   const bubbles = page.locator('.side-chat-bubble[data-actor-id="product"]');
   const stop = bubbles.first().getByRole("button", { name: "Stop Product reply", exact: true });
   await expect(stop).toBeVisible();
@@ -1129,7 +1202,7 @@ test("the real shell deep-links an actor view that survives reload and returns w
 });
 
 // Real-shell fixture with two root actors, one sub-actor and three work items (S9).
-// With `projects`, Planner (and its sub-actor) belongs to the Backend project, UI has no workers and Reviewer is Unassigned;
+// With `projects`, Planner (and its sub-actor) belongs to Backend, UI has its default worker and Reviewer is Unassigned;
 // the mock partitions `room?chat=` the way docs/actor-project-chats.md specifies.
 async function shellFixture(page: Page, search = "view=actor&actorId=root-1", options: { projects?: boolean } = {}) {
   const errors: string[] = [];
@@ -1156,10 +1229,21 @@ async function shellFixture(page: Page, search = "view=actor&actorId=root-1", op
     { id: "root-1", name: "Planner", rootActorId: "root-1", parentActorId: null, model: DEFAULT_MODEL, counts: { open: 2, attention: 1 }, running: 1 },
     { id: "root-2", name: "Reviewer", rootActorId: "root-2", parentActorId: null, model: DEFAULT_MODEL, counts: { open: 1, attention: 0 }, running: 1 },
     { id: "sub-1", name: "Planner helper", rootActorId: "root-1", parentActorId: "root-1", model: DEFAULT_MODEL, counts: { open: 1, attention: 0 }, running: 1 }] };
-  if (options.projects) Object.assign(summary, { actors: summary.actors.map(entry => entry.id === "root-1" ? { ...entry, projectIds: ["backend"] } : entry),
-    groups: [{ key: "backend", projectId: "backend", name: "Backend", registered: true, actorIds: ["root-1"] },
-      { key: "ui", projectId: "ui", name: "UI", registered: true, actorIds: [] },
-      { key: "unassigned", projectId: null, name: "Unassigned", registered: true, actorIds: ["root-2"] }] });
+  if (options.projects) {
+    const defaultWorker = { ...actor("ui-default", "UI project actor"), projectIds: ["ui"] };
+    room.actors.push(defaultWorker);
+    Object.assign(summary, {
+      actors: [
+        ...summary.actors.map(entry => entry.id === "root-1" ? { ...entry, projectIds: ["backend"] } : entry),
+        { ...defaultWorker, counts: { open: 0, attention: 0 }, running: 0 }
+      ],
+      groups: [
+        { key: "backend", projectId: "backend", name: "Backend", registered: true, actorIds: ["root-1"] },
+        { key: "ui", projectId: "ui", name: "UI", registered: true, actorIds: [defaultWorker.id] },
+        { key: "unassigned", projectId: null, name: "Unassigned", registered: true, actorIds: ["root-2"] }
+      ]
+    });
+  }
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/api/**", async route => {
     const request = route.request();
@@ -1714,7 +1798,7 @@ for (const width of [1440, 390]) test(`Workers sidebar groups workers by project
   await page.setViewportSize({ width, height: 900 });
   await page.getByRole("tab", { name: "Workers", exact: false }).click();
   const groups = s.sidebarActors.locator("section.actor-list-group");
-  // Registered projects in registry order (including one with no workers), then Unassigned last.
+  // Registered projects in registry order, then Unassigned last.
   await expect(groups).toHaveCount(3);
   await expect(groups.locator("h3")).toHaveText([/Backend/, /UI/, /Unassigned/]);
   const backend = groups.nth(0);
@@ -1723,11 +1807,22 @@ for (const width of [1440, 390]) test(`Workers sidebar groups workers by project
   await expect(backend.locator('button.actor-list-row[data-sub="true"]')).toHaveAttribute("data-actor-id", "sub-1");
   // Planner and its sub-actor each run one task: the group counts 2, the sub-actor is not added twice.
   await expect(backend.locator("h3 .actor-list-running")).toHaveAttribute("aria-label", "2 running");
-  await expect(groups.nth(1).locator("button.actor-list-row")).toHaveCount(0);
-  await expect(groups.nth(1)).toContainText("No workers in this project.");
+  await expect(groups.nth(1).locator("button.actor-list-row")).toHaveText(/UI project actor/);
+  await expect(groups.nth(1).locator("button.actor-list-room")).toHaveCount(0);
   await expect(groups.nth(1).locator("h3 .actor-list-running")).toHaveCount(0);
   await expect(groups.nth(2).locator("button.actor-list-row")).toHaveAttribute("data-actor-id", "root-2");
   await expect(groups.nth(2).locator("h3 .actor-list-running")).toHaveAttribute("aria-label", "1 running");
+  // Group chat follows the actor node presentation: matching avatar box size and two-line identity copy.
+  const backendRoom = backend.locator("button.actor-list-room");
+  const backendFirstRow = backend.locator("button.actor-list-row").first();
+  await expect(backendRoom.locator(".actor-list-node-copy > strong")).toHaveText("Group chat");
+  await expect(backendRoom.locator(".actor-list-node-copy > small")).toHaveText("Backend");
+  const roomAvatarBox = await backendRoom.locator(".actor-list-room-avatar").boundingBox();
+  const rowAvatarBox = await backendFirstRow.locator(".actor-avatar").boundingBox();
+  expect(roomAvatarBox?.width).toBe(rowAvatarBox?.width);
+  expect(roomAvatarBox?.height).toBe(rowAvatarBox?.height);
+  // Idle workers hide zero-count "Open 0" noise.
+  await expect(s.row("ui-default").locator('[data-kind="open"]')).toHaveCount(0);
   // Collapsing keeps the heading and hides the group's rows.
   const toggle = backend.getByRole("button", { name: /Backend/ }).first();
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
@@ -1739,6 +1834,10 @@ for (const width of [1440, 390]) test(`Workers sidebar groups workers by project
   await expect(backend.locator("button.actor-list-row").first()).toBeVisible();
   const box = await s.sidebarActors.boundingBox();
   if (box) expect(box.x + box.width).toBeLessThanOrEqual(width);
+  // Opening the chat takes over the screen on mobile.
+  await backendRoom.focus();
+  await backendRoom.press("Enter");
+  await expect(backendRoom).toHaveAttribute("aria-current", "true");
   expect(s.errors).toEqual([]);
 });
 
@@ -1845,6 +1944,7 @@ test("each project has its own group chat: URL, reload, history, @ candidates, r
   await expect(page).toHaveURL(/#view=workspace-chat&chat=backend$/);
   const chat = page.getByRole("region", { name: "Workspace manager chat" });
   await expect(chat.getByRole("heading", { name: "Backend group chat" })).toBeVisible();
+  await expect(chat.getByText("2 workers", { exact: true })).toBeVisible();
   await expect(s.sidebarActors.getByRole("button", { name: "Backend group chat", exact: true })).toHaveAttribute("aria-current", "true");
   await expect.poll(() => s.chatQueries.includes("backend")).toBe(true);
   // The server partition: the legacy seed round lives in Unassigned, not here.
@@ -1877,17 +1977,25 @@ test("each project has its own group chat: URL, reload, history, @ candidates, r
   await expect.poll(() => s.requests.length).toBe(1);
   expect(s.requests[0]).toMatchObject({ userPrompt: "Backend draft", chatProjectId: "backend", namedActorIds: [] });
   await expect(chat.locator("section.actor-room-round")).toHaveCount(1);
-  // A project without workers explains how to add them and cannot send.
-  await s.sidebarActors.getByRole("button", { name: "UI group chat", exact: true }).click();
-  await expect(chat).toContainText("No workers in this project yet.");
-  await s.input.fill("Anyone?");
-  await expect(s.send).toBeDisabled();
+  // A project with its default worker opens the direct actor view.
+  await expect(s.sidebarActors.getByRole("button", { name: "UI group chat", exact: true })).toHaveCount(0);
+  await s.row("ui-default").click();
+  await expect(page).toHaveURL(/actorId=ui-default/);
   // The Unassigned chat sends with chatProjectId null.
   await s.sidebarActors.getByRole("button", { name: "Unassigned group chat", exact: true }).click();
   await s.input.fill("Unassigned request");
   await s.send.click();
   await expect.poll(() => s.requests.length).toBe(2);
   expect(s.requests[1]).toMatchObject({ userPrompt: "Unassigned request", chatProjectId: null });
+  await page.route("**/api/profile-analytics?*", route => route.fulfill({ json: { accounts: [], activity: [], reasoning: [], skills: [], trend: [], summary: {} } }));
+  await page.route("**/api/settings/roundtable-actors", route => route.fulfill({ json: { revision: 0, actors: [] } }));
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "Agent actors", exact: true }).click();
+  const settings = page.getByRole("tabpanel", { name: "Agent actors", exact: true });
+  await settings.getByRole("button", { name: "Workers", exact: true }).click();
+  await expect(settings.getByRole("button", { name: "UI project actor", exact: true })).toBeVisible();
+  await expect(settings.getByRole("button", { name: "Open UI group chat", exact: true })).toHaveCount(0);
+  await expect(settings.getByRole("button", { name: "Open Backend group chat", exact: true })).toBeVisible();
   expect(s.errors).toEqual([]);
 });
 
@@ -1897,6 +2005,90 @@ test("a group chat opened beside a task session keeps the project chat key in th
   await expect(page).toHaveURL(/#view=workspace-chat&chat=backend$/);
   await expect(page.getByRole("region", { name: "Workspace manager chat" }).getByRole("heading", { name: "Backend group chat" })).toBeVisible();
   expect(s.errors).toEqual([]);
+});
+
+test("an embedded task switch finishes startup if it supersedes the initial snapshot", async ({ page }) => {
+  await shellFixture(page, "view=workspace-chat", { projects: true });
+  const snapshot = {
+    session: { id: "embedded-task", workspaceId: "actors-test", title: "Embedded task", cwd: "/tmp/actors", threadId: "embedded-thread" },
+    turns: []
+  };
+  let snapshotReads = 0;
+  const initialSnapshot = Promise.withResolvers<void>();
+  const embeddedSwitch = Promise.withResolvers<void>();
+  await page.route("**/api/sessions/embedded-task/side-chats", route => route.fulfill({ json: { sideChats: [], jobs: [] } }));
+  await page.route("**/api/sessions/embedded-task/snapshot*", async route => {
+    if (++snapshotReads === 1) await initialSnapshot.promise;
+    await route.fulfill({ json: snapshot });
+  });
+  await page.route("**/api/sessions/switch", async route => {
+    await embeddedSwitch.promise;
+    await route.fulfill({ json: snapshot });
+  });
+  try {
+    await page.goto("/e2e/support/actor-room.html?shell=1&workspaceId=actors-test&sessionId=embedded-task#view=workspace-chat&chat=backend");
+    const composer = page.locator("section.session-main-block form.composer");
+    const send = composer.getByRole("button", { name: "Send", exact: true });
+    await expect(send).toBeDisabled();
+    await expect(send).toHaveAttribute("title", "Wait for the session to finish switching.");
+    await send.hover();
+    expect(await send.evaluate(button => {
+      const bounds = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+    })).toBe(true);
+
+    embeddedSwitch.resolve();
+    await expect(send).toBeDisabled();
+    await expect(send).toHaveAttribute("title", "Enter a message, add an attachment, or add a quote.");
+    await composer.getByRole("textbox", { name: "Message", exact: true }).fill("A test draft");
+    await expect(send).toBeEnabled();
+    await expect(send).toHaveAttribute("title", "Send");
+    await composer.getByRole("button", { name: "Clear", exact: true }).click();
+    await expect(send).toBeDisabled();
+    await expect(send).toHaveAttribute("title", "Enter a message, add an attachment, or add a quote.");
+  } finally {
+    initialSnapshot.resolve();
+    embeddedSwitch.resolve();
+  }
+});
+
+test("the embedded Composer explains when Steer is disabled before and during a queue request", async ({ page }) => {
+  await shellFixture(page, "view=workspace-chat", { projects: true });
+  const snapshot = {
+    session: { id: "busy-task", workspaceId: "actors-test", title: "Busy task", cwd: "/tmp/actors", threadId: "busy-thread" },
+    turns: [{ id: "busy-turn", status: "running", userInput: "First prompt", agentResponse: "", created: timestamp }]
+  };
+  await page.route("**/api/sessions/busy-task/snapshot*", route => route.fulfill({ json: snapshot }));
+  await page.route("**/api/sessions/switch", route => route.fulfill({ json: snapshot }));
+  await page.route("**/api/sessions/busy-task/side-chats", route => route.fulfill({ json: { sideChats: [], jobs: [] } }));
+  const queueResponse = Promise.withResolvers<void>();
+  const queueRequest = Promise.withResolvers<{ turnId: string; message: string; sessionId: string }>();
+  await page.route("**/api/pending-turns", async route => {
+    const prompt = route.request().postDataJSON();
+    queueRequest.resolve(prompt);
+    await queueResponse.promise;
+    await route.fulfill({ json: { ok: true, turn: { id: prompt.turnId } } });
+  });
+  try {
+    await page.goto("/e2e/support/actor-room.html?shell=1&workspaceId=actors-test&sessionId=busy-task#view=workspace-chat&chat=backend");
+    const composer = page.locator("section.session-main-block form.composer");
+    const steer = composer.getByRole("button", { name: "Steer", exact: true });
+    const queue = composer.getByRole("button", { name: "Queue", exact: true });
+    await expect(steer).toBeDisabled();
+    await expect(steer).toHaveAttribute("title", "Enter a message, add an attachment, or add a quote.");
+    await composer.getByRole("textbox", { name: "Message", exact: true }).fill("Queue this test draft");
+    await expect(steer).toBeEnabled();
+    await expect(steer).toHaveAttribute("title", "Steer");
+    await queue.click();
+    await expect(steer).toBeDisabled();
+    await expect(steer).toHaveAttribute("title", "A prompt is being submitted.");
+    await expect(composer.getByRole("button", { name: "Sending", exact: true })).toHaveAttribute("title", "A prompt is being submitted.");
+    expect(await queueRequest.promise).toMatchObject({ sessionId: snapshot.session.id, message: "Queue this test draft" });
+    queueResponse.resolve();
+    await expect(steer).toHaveAttribute("title", "Enter a message, add an attachment, or add a quote.");
+  } finally {
+    queueResponse.resolve();
+  }
 });
 
 test("a round table opened in a project group chat is started in that project", async ({ page }) => {
@@ -1928,6 +2120,7 @@ for (const width of [1280, 390]) test(`group chat round table opens a new sessio
   const state = await fixture(page);
   await page.route("**/api/settings/roundtable-actors", route => route.fulfill({ json: consultantLibrary }));
   const toggle = page.getByRole("button", { name: "Round table mode", exact: true });
+  await page.getByRole("switch", { name: "Fast Mode" }).click();
   await expect(toggle).toHaveAttribute("aria-pressed", "false");
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-pressed", "true");
@@ -1943,9 +2136,9 @@ for (const width of [1280, 390]) test(`group chat round table opens a new sessio
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(() => page.evaluate(() => document.body.dataset.openedSession)).toBe("rt-session-1");
   expect(state.roundtableCalls).toHaveLength(1);
-  expect(state.roundtableCalls[0]).toMatchObject({ message: "Should we split the billing service?" });
+  expect(state.roundtableCalls[0]).toMatchObject({ message: "Should we split the billing service?", hostProfile: { fastMode: true } });
   expect(state.roundtableCalls[0].actors.map(item => item.name)).toEqual(["Critic", "Builder", "User advocate"]);
-  expect(Object.keys(state.roundtableCalls[0]).sort()).toEqual(["actors", "chatProjectId", "message", "requestId"]);
+  expect(Object.keys(state.roundtableCalls[0]).sort()).toEqual(["actors", "chatProjectId", "hostProfile", "message", "requestId"]);
   // The session is bound to the group chat's project; this is the Unassigned chat.
   expect(state.roundtableCalls[0].chatProjectId).toBeNull();
   // No in-place group chat round is created; the mode turns off after one prompt.

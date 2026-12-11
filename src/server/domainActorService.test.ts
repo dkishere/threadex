@@ -22,7 +22,7 @@ import { actorNativeAgentName, actorNativeSignals, actorSplitHostContext } from 
 import { actorSummary } from "./domainActorSummary";
 import { resolveActorTaskBinding } from "./domainActorProject";
 import type { SessionStore } from "./sessionStore";
-import type { SessionSummarizer } from "./sessionSummarizer";
+import { SessionSummarizer } from "./sessionSummarizer";
 
 test("actor attachments reach responders and tasks, survive retries, and reject changed bytes", async () => {
   const directory = mkdtempSync(join(tmpdir(), "actor-files-"));
@@ -86,6 +86,43 @@ function harness(overrides: Partial<DomainActorDependencies> = {}) {
   return { service, store, rooms, starts, decisions, deps, create, captures: () => captures };
 }
 const request = { workspaceId: "ws", requestId: "request", userPrompt: "Implement this" };
+test("actor roster reads provision one default per empty registered project in each workspace", async () => {
+  const projects = [{ id: "backend", name: "Backend" }, { id: "frontend", name: "Frontend" }];
+  const h = harness({ listProjects: async workspaceId => workspaceId === "ws" ? projects : [projects[0]] });
+  await h.create("existing");
+  await h.service.updateActor("ws", "existing", { projectIds: ["frontend"] });
+  const existing = (await h.service.listActors("ws"))[0];
+
+  const [first, concurrent] = await Promise.all([h.service.getProjectActorRoom("ws"), h.service.getProjectActorRoom("ws")]);
+  assert.deepEqual(first.room.actors, concurrent.room.actors);
+  assert.deepEqual(first.room.actors[0], existing);
+  assert.equal(first.room.actors.length, 2);
+  const defaultActor = first.room.actors[1];
+  assert.equal(defaultActor.name, "Backend project actor");
+  assert.equal(defaultActor.workspaceId, "ws");
+  assert.equal(defaultActor.rootActorId, defaultActor.id);
+  assert.deepEqual(defaultActor.projectIds, ["backend"]);
+  assert.deepEqual(actorSummary(first.room, [], undefined, first.projects).groups?.map(group => group.actorIds),
+    [[defaultActor.id], [existing.id], []]);
+  assert.equal((await h.service.getProjectActorRoom("ws")).room.revision, first.room.revision);
+
+  projects.push({ id: "new-project", name: "Backend" });
+  const updated = (await h.service.getProjectActorRoom("ws")).room;
+  assert.deepEqual(updated.actors.slice(0, 2), first.room.actors);
+  assert.equal(updated.actors[2].name, "Backend project actor (2)");
+  assert.deepEqual(updated.actors[2].projectIds, ["new-project"]);
+  const other = (await h.service.getProjectActorRoom("other")).room;
+  assert.equal(other.actors.length, 1);
+  assert.equal(other.actors[0].name, defaultActor.name);
+  assert.notEqual(other.actors[0].id, defaultActor.id);
+  assert.equal(other.actors[0].workspaceId, "other");
+});
+
+test("an unavailable project registry leaves the actor roster readable", async () => {
+  const h = harness({ listProjects: async () => { throw new Error("Project registry unavailable"); } });
+  assert.deepEqual(await h.service.getProjectActorRoom("ws"), { room: await h.store.getRoom("ws"), projects: null });
+});
+
 test("a Composer mention resolves a fix in its review session without importing actor-chat instructions", async () => {
   const priorActorRequest = "Change the actor registry settings";
   const composerMessage = "@Nobara fix";
@@ -133,7 +170,7 @@ test("a Composer mention resolves a fix in its review session without importing 
   assert.deepEqual(start.workItem.canonicalUserMessages, [composerMessage]);
   assert.equal(start.workItem.preparedPrompt, reviewFinding);
   assert.equal(actorExecutionMessage(start.userPrompt, start.workItem),
-    `Original user request (canonical authorization):\n${composerMessage}\n\nActor-prepared execution brief:\n${reviewFinding}`);
+    `Task brief (bounded by user authorization below):\n${reviewFinding}\n\nLatest user message (canonical authorization):\n${composerMessage}`);
 });
 
 test("a missing-task report dispatches only creation repair even when peers also claim the missing task's contents", async () => {
@@ -380,19 +417,19 @@ test("chat reply Retry reruns only the failed speaker, keeps history, guards dup
 });
 
 test("reply Retry uses each newly selected gear through the model runner and preserves other replies and chats", async () => {
-  const calls: Array<{ model?: string; effort?: string }> = [];
+  const calls: Array<{ model?: string; effort?: string; fastMode?: boolean }> = [];
   let fail = true;
   const hooks = actorModelHooks({ getDomainActorRoom: async () => null } as unknown as SessionStore, {
-    runBackgroundJsonTask: async (_workspace: string, _task: string, _prompt: string, options: { model?: string; effort?: string }) => {
-      calls.push({ model: options.model, effort: options.effort });
+    runBackgroundJsonTask: async (_workspace: string, _task: string, _prompt: string, options: { model?: string; effort?: string; fastMode?: boolean }) => {
+      calls.push({ model: options.model, effort: options.effort, ...(options.fastMode === undefined ? {} : { fastMode: options.fastMode }) });
       if (fail) throw new Error("provider unavailable");
       return JSON.stringify({ text: "I can do it", claim: true, preparedPrompt: "Implement it", model: options.model });
     }
   } as unknown as SessionSummarizer, "http://localhost");
   const h = harness({ respond: input => input.actor.id === "b" ? Promise.resolve({ text: "B opinion", claim: false }) : hooks.respond(input) });
   const original = { model: MODEL_CATALOG.claudeSonnet.id, effort: "medium" };
-  const second = { model: MODEL_CATALOG.sol61.id, effort: "high" };
-  const latest = { model: MODEL_CATALOG.luna.id, effort: "low" };
+  const second = { model: MODEL_CATALOG.sol61.id, effort: "high", fastMode: true };
+  const latest = { model: MODEL_CATALOG.luna.id, effort: "low", fastMode: false };
   await h.create("a", { model: original.model, allowedModels: [original.model, second.model, latest.model] });
   await h.create("b");
   const round = await h.service.submit({ ...request, requestId: "gear-retry", chatProjectId: null, namedActorIds: ["a", "b"], responseProfile: original });
@@ -402,6 +439,7 @@ test("reply Retry uses each newly selected gear through the model runner and pre
   const otherBefore = structuredClone((await h.store.getRoom("ws")).rounds.find(item => item.id === other.id));
   const failedAgain = await h.service.retryReply("ws", round.id, "a", second);
   assert.equal(failedAgain.replies.find(reply => reply.actorId === "a")!.status, "error");
+  assert.deepEqual(failedAgain.replyResponseProfiles, { a: second });
   await assert.rejects(h.service.retryReply("ws", round.id, "a", { model: "unknown", effort: "high" }), /Invalid actor response gear/);
   await assert.rejects(h.service.retryReply("ws", round.id, "a", { model: second.model, effort: "invalid" }), /Invalid actor response gear/);
   fail = false;
@@ -412,6 +450,7 @@ test("reply Retry uses each newly selected gear through the model runner and pre
   assert.deepEqual(retried.replies.find(reply => reply.actorId === "b"), round.replies.find(reply => reply.actorId === "b"));
   assert.deepEqual((await h.store.getRoom("ws")).rounds.find(item => item.id === other.id), otherBefore);
   assert.equal(h.starts[0].workItem.model, latest.model, "execution model checks use the retried speaker's provider");
+  assert.equal(h.starts[0].workItem.executionEffort, "medium", "a retry's Low reply gear does not replace the configured task effort for mechanical work");
   assert.equal((await h.store.getRoom("ws")).actors.find(actor => actor.id === "a")!.model, original.model);
 });
 
@@ -766,8 +805,6 @@ test("uncertain fast-track delivery retries the same reference without new work 
   const input = { ...request, requestId: "lost-fast-receipt", userPrompt: "Continue the same Composer change" };
   assert.match((await h.service.submit(input)).error!, /Receipt lost/);
   await h.store.change("ws", room => { room.actors[0].allowedModelTiers = ["codex-astra"]; });
-  assert.match((await h.service.submit(input)).error!, /permissions changed/); assert.equal(calls, 1);
-  await h.store.change("ws", room => { room.actors[0].allowedModelTiers = ["codex-astra", "codex-luna"]; });
   const round = await h.service.submit(input);
   assert.equal(round.workItemId, first.workItemId); assert.equal(round.status, "assigned"); assert.equal(calls, 2); assert.equal(h.starts.length, 1);
 });
@@ -1523,7 +1560,8 @@ test("single selected SH full claim opens from its brief without post-claim Deci
 });
 
 test("completed unrelated tasks do not restore model/workflow Decisions for full claims", async () => {
-  const h = harness({ updateTask: async () => { throw new Error("Independent objective must not continue"); } });
+  const h = harness({ updateTask: async () => { throw new Error("Independent objective must not continue"); },
+    respond: async () => ({ text: "I can do this", claim: true, preparedPrompt: "Implement the requested change.", model: MODEL_CATALOG.luna.id }) });
   await h.create("a");
   await h.service.submit({ ...request, namedActorIds: ["a"] });
   await h.store.change("ws", room => { room.workItems[0].status = "completed"; });
@@ -1604,24 +1642,34 @@ test("an incompatible default requires model selection instead of allowed[0]", a
     const result = await decide(req);
     return result.ok ? { ...result, answers: { model: { kind: "choice", choice: CURRENT_CODEX_TIER_MODELS.astra, confidence: 1 } } } : result;
   };
-  await h.service.submit({ ...request, namedActorIds: ["a"], responseProfile: { model: MODEL_CATALOG.luna.id, effort: "low" } });
+  // A permitted gear model would run directly; an unpermitted Codex gear leaves the choice to Decision.
+  await h.service.submit({ ...request, namedActorIds: ["a"], responseProfile: { model: MODEL_CATALOG.terra61.id, effort: "low" } });
   assert.equal(h.starts[0].workItem.model, CURRENT_CODEX_TIER_MODELS.astra);
   await h.service.settled();
 });
 
 test("task effort follows the selected tier and Decision's workload kind without changing the actor's setting", async () => {
-  const cases: Array<[string, string, string]> = [[MODEL_CATALOG.luna.id, "reasoning", "xhigh"], [MODEL_CATALOG.luna.id, "mechanical", "medium"], [CURRENT_CODEX_TIER_MODELS.sol, "reasoning", "medium"]];
+  const cases: Array<[string, string, string]> = [
+    [MODEL_CATALOG.luna.id, "reasoning", "xhigh"],
+    [MODEL_CATALOG.luna.id, "mechanical", "medium"],
+    [MODEL_CATALOG.terra61.id, "deep_reasoning", "max"],
+    [CURRENT_CODEX_TIER_MODELS.sol, "reasoning", "medium"],
+    [CURRENT_CODEX_TIER_MODELS.astra, "reasoning", "high"],
+    [CURRENT_CODEX_TIER_MODELS.astra, "deep_reasoning", "xhigh"],
+    [CURRENT_CODEX_TIER_MODELS.astra, "mechanical", "medium"]
+  ];
   for (const [model, workloadKind, expected] of cases) {
     const h = harness();
-    await h.create("a", { model: MODEL_CATALOG.claudeOpus.id, effort: "medium", allowedModels: [MODEL_CATALOG.claudeOpus.id, MODEL_CATALOG.luna.id, MODEL_CATALOG.sol61.id] });
+    await h.create("a", { model: MODEL_CATALOG.claudeOpus.id, effort: "medium",
+      allowedModels: [MODEL_CATALOG.claudeOpus.id, MODEL_CATALOG.luna.id, MODEL_CATALOG.terra61.id, MODEL_CATALOG.sol61.id, CURRENT_CODEX_TIER_MODELS.astra] });
     const decide = h.deps.decide;
     h.deps.decide = async req => {
       const result = await decide(req);
       return result.ok && req.purpose === "model_select" ? { ...result, answers: { model: { kind: "choice", choice: model, confidence: 1 },
         workload_kind: { kind: "choice", choice: workloadKind, confidence: 1 } } } : result;
     };
-    // The Codex response gear makes the Claude default incompatible, so Decision selects the model and workload kind.
-    await h.service.submit({ ...request, namedActorIds: ["a"], responseProfile: { model: MODEL_CATALOG.luna.id, effort: "low" } });
+    // The unpermitted Codex response gear makes the Claude default incompatible, so Decision selects the model and workload kind.
+    await h.service.submit({ ...request, namedActorIds: ["a"], responseProfile: { model: MODEL_CATALOG.gpt54.id, effort: "low" } });
     assert.equal(h.starts[0].workItem.model, model);
     assert.equal(h.starts[0].workItem.executionEffort, expected, `${model} ${workloadKind}`);
     assert.equal((await h.service.listActors("ws"))[0].effort, "medium");
@@ -1631,8 +1679,9 @@ test("task effort follows the selected tier and Decision's workload kind without
 
 test("a claiming actor's proposed effort raises the task effort above the floor but never lowers it", async () => {
   for (const [proposed, expected] of [["xhigh", "xhigh"], ["low", "medium"], [undefined, "medium"]] as const) {
-    const h = harness({ respond: async () => ({ text: "Do it", claim: true, preparedPrompt: "Investigate", model: MODEL_CATALOG.sol61.id, ...(proposed ? { effort: proposed } : {}) }) });
-    await h.create("a", { model: MODEL_CATALOG.sol61.id, effort: "medium", allowedModels: [MODEL_CATALOG.sol61.id] });
+    const model = MODEL_CATALOG.sol62.id;
+    const h = harness({ respond: async () => ({ text: "Do it", claim: true, preparedPrompt: "Investigate", model, ...(proposed ? { effort: proposed } : {}) }) });
+    await h.create("a", { model, effort: "medium", allowedModels: [model] });
     const round = await h.service.submit({ ...request, namedActorIds: ["a"] });
     assert.equal(round.replies[0].proposedEffort, proposed, String(proposed));
     assert.equal(h.starts[0].workItem.executionEffort, expected, String(proposed));
@@ -1999,9 +2048,8 @@ test("a refused or uncertain host launch retains every assignment and a retry re
   }
 });
 
-test("a permission change before partial dispatch blocks the child before its host starts and a retry after restoring it recovers the child", async () => {
-  const updates: Array<Parameters<NonNullable<DomainActorDependencies["updateTask"]>>[0]> = [];
-  const h = harness({ respond: async () => partialReply, planClaims: async () => partialPlan([]), updateTask: async input => { updates.push(input); } });
+test("a group split keeps its chosen child model when the actor tier changes before dispatch", async () => {
+  const h = harness({ respond: async () => partialReply, planClaims: async () => partialPlan([]) });
   await h.create("a"); await h.create("b");
   const decide = h.deps.decide;
   h.deps.decide = async req => {
@@ -2012,35 +2060,20 @@ test("a permission change before partial dispatch blocks the child before its ho
   const childAtLaunch: string[] = [];
   h.deps.startTask = async start => {
     h.starts.push(start);
-    // The host runner reads the room when its turn starts; the child must already be closed then.
+    // The host runner reads the room when its turn starts.
     childAtLaunch.push((await h.service.getRoom("ws")).workItems[1].status);
     return { sessionId: start.sessionId, turnId: start.turnId };
   };
   const input = { ...request, userPrompt: "API and UI all!", namedActorIds: ["a", "b"] };
   const round = await h.service.submit(input);
-  let works = (await h.service.getRoom("ws")).workItems;
+  const works = (await h.service.getRoom("ws")).workItems;
   assert.equal(round.status, "awaiting_pickup"); assert.equal(works.length, 2); assert.equal(h.starts.length, 1);
-  assert.deepEqual(childAtLaunch, ["failed"]);
-  assert.equal(works[1].dispatched, false);
-  assert.match(works[1].dispatchError!, /permission changed.*unpicked/);
+  assert.deepEqual(childAtLaunch, ["claimed"]);
+  assert.equal(works[1].dispatched, true);
+  assert.equal(works[1].dispatchError, null);
   assert.deepEqual(works[1].requirementIds, ["ui"]);
-  assert.equal(updates.length, 0);
-
-  h.deps.decide = decide;
   await new DomainActorService(h.store, h.deps).submit(input);
-  assert.equal(updates.length, 0, "a retry while permission is still missing keeps the child unpicked");
-  assert.match((await h.service.getRoom("ws")).workItems[1].dispatchError!, /permission changed/);
-
-  await h.service.updateActor("ws", "b", { model: works[1].model, allowedModels: [works[1].model] });
-  await new DomainActorService(h.store, h.deps).submit(input);
-  works = (await h.service.getRoom("ws")).workItems;
-  assert.equal(h.starts.length, 1, "the running host is never relaunched");
-  assert.equal(works[1].status, "assigned"); assert.equal(works[1].dispatched, true); assert.equal(works[1].dispatchError, null);
-  assert.equal(updates.length, 1);
-  assert.equal(updates[0].workItem.id, works[0].id); assert.match(updates[0].requestId, /^native-recover:/);
-  assert.match(updates[0].userPrompt, new RegExp(`Start its sub-agent ${works[1].nativeAgent!.name}`));
-  await new DomainActorService(h.store, h.deps).submit(input);
-  assert.equal(updates.length, 1, "a recovered child is not queued twice");
+  assert.equal(h.starts.length, 1);
   await h.service.settled();
 });
 
@@ -2098,12 +2131,13 @@ test("a crash after reserving a recovery resends that saved recovery on retry", 
   await h.service.settled();
 });
 
-test("a child revoked after its host was queued but before the runner defined it is recovered by a retry after restoring it", async () => {
+test("a legacy child revoked after its host was queued is recovered by a retry after restoring it", async () => {
   const queue = recoveryQueue();
   const h = harness({ respond: async () => partialReply, planClaims: async () => partialPlan([]), updateTask: queue.updateTask });
   await h.create("a"); await h.create("b");
   const input = { ...request, userPrompt: "API and UI all!", namedActorIds: ["a", "b"] };
   await h.service.submit(input);
+  await h.store.change("ws", room => { delete room.workItems[1].groupChatModelSelection; });
   let [host, child] = (await h.service.getRoom("ws")).workItems;
   assert.equal(child.dispatched, true, "the host receipt carried the permitted child");
   const model = child.model;
@@ -2149,12 +2183,13 @@ test("only the recovery's own host turn claims and settles it; earlier queued tu
   await h.service.settled();
 });
 
-test("a child revoked again after its recovery was queued becomes retryable once its recovery turn ends", async () => {
+test("a legacy child revoked again after its recovery was queued becomes retryable once its recovery turn ends", async () => {
   const queue = recoveryQueue();
   const h = harness({ respond: async () => partialReply, planClaims: async () => partialPlan([]), updateTask: queue.updateTask });
   await h.create("a"); await h.create("b");
   const input = { ...request, userPrompt: "API and UI all!", namedActorIds: ["a", "b"] };
   await h.service.submit(input);
+  await h.store.change("ws", room => { delete room.workItems[1].groupChatModelSelection; });
   const [host] = (await h.service.getRoom("ws")).workItems;
   const model = (await h.service.getRoom("ws")).workItems[1].model;
   await permissionLost(h);
@@ -2872,6 +2907,7 @@ test("gearbox dialogs respond in recipient order with separate deadlines and ret
   await h.service.submit(input);
   assert.equal(order.length, 2, "retry does not regenerate replies");
   await assert.rejects(h.service.submit({ ...input, responseProfile: { ...input.responseProfile, effort: "medium" } }), /reused/);
+  await assert.rejects(h.service.submit({ ...input, responseProfile: { ...input.responseProfile, fastMode: true } }), /reused/);
   await h.service.settled();
 });
 
@@ -2880,6 +2916,8 @@ test("invalid response gears are rejected before saving a round", async () => {
   for (const responseProfile of [{ model: "unknown-model", effort: "high" }, { model: MODEL_CATALOG.luna.id, effort: "invalid" }]) {
     await assert.rejects(h.service.submit({ ...request, responseProfile }), /Invalid actor response gear/);
   }
+  const invalidFastMode = "fast" as unknown as boolean;
+  await assert.rejects(h.service.submit({ ...request, responseProfile: { model: MODEL_CATALOG.luna.id, effort: "medium", fastMode: invalidFastMode } }), /Invalid actor response gear/);
   assert.equal((await h.service.getRoom("ws")).rounds.length, 0);
 });
 
@@ -2887,7 +2925,7 @@ test("prompt provider survives claim, serial assignment and authorized parallel 
   const h = harness();
   await h.create("root"); await h.create("sub", { parentActorId: "root" }); await h.create("peer");
   const round = await h.service.submit({ ...request, namedActorIds: ["root"], responseProfile: { model: MODEL_CATALOG.claudeSonnet.id, effort: "high" } });
-  assert.equal(h.starts[0].workItem.model, MODEL_CATALOG.claudeHaiku.id);
+  assert.equal(h.starts[0].workItem.model, MODEL_CATALOG.claudeSonnet.id, "a sole claimant without a model runs the group chat gear model");
   await h.service.assign({ workspaceId: "ws", workItemId: round.workItemId!, executorActorId: "sub", requestId: "serial", model: MODEL_CATALOG.astra.id });
   const parent = (await h.service.getRoom("ws")).workItems[0];
   assert.equal(parent.model, MODEL_CATALOG.claudeHaiku.id);
@@ -2902,7 +2940,7 @@ test("prompt provider survives claim, serial assignment and authorized parallel 
   for (const decision of h.decisions.filter(decision => decision.purpose === "model_select")) {
     for (const question of decision.questions.filter(question => question.id.startsWith("model"))) {
       assert.ok(question.kind === "choice");
-      assert.deepEqual(Object.keys(question.options), [MODEL_CATALOG.claudeHaiku.id, MODEL_CATALOG.claudeSonnet.id, MODEL_CATALOG.claudeOpus.id]);
+      assert.deepEqual(Object.keys(question.options), [MODEL_CATALOG.claudeHaiku.id, MODEL_CATALOG.claudeSonnet.id, MODEL_CATALOG.claudeOpus.id, MODEL_CATALOG.claudeFable.id]);
     }
   }
   assert.ok(h.starts.every(start => start.workItem.model.startsWith("claude-")));
@@ -2935,7 +2973,7 @@ test("short go-ahead work snapshots only the earlier requests the actor selected
 });
 
 test("a response gear does not change actor task permissions or execution model decisions", async () => {
-  const h = harness();
+  const h = harness({ respond: async () => ({ text: "I can do this", claim: true, preparedPrompt: "Implement the requested change.", model: MODEL_CATALOG.luna.id }) });
   await h.create("actor", { allowedModels: [MODEL_CATALOG.luna.id], effort: "medium" });
   const round = await h.service.submit({ ...request, namedActorIds: ["actor"], responseProfile: { model: MODEL_CATALOG.sol.id, effort: "high" } });
   assert.equal(round.status, "awaiting_pickup");
@@ -2968,7 +3006,7 @@ test("authorized parallel delegation reserves independent work concurrently and 
   assert.equal(first.workItems.length, 2); assert.equal(attempts.length, 2);
   assert.ok(first.workItems.every(work => work.parentWorkItemId === parent.id && work.dispatchError));
   assert.deepEqual((await h.service.getRoom("ws")).workItems[0], { ...parent, parallelRequests: (await h.service.getRoom("ws")).workItems[0].parallelRequests });
-  assert.ok(attempts.every(start => start.userPrompt === round.userPrompt));
+  assert.ok(attempts.every(start => start.userPrompt === input.currentUserPrompt));
   assert.ok(attempts.every(start => start.advisories[0].text.includes(start.workItem.delegatedTask!)));
   assert.ok(attempts.every(start => start.workItem.preparedPrompt === start.workItem.delegatedTask));
   assert.ok(attempts.every(start => start.workItem.parentPreparedPrompt === parent.preparedPrompt));
@@ -3079,6 +3117,91 @@ test("actor handoff creates one linked follow-up work item for the target actor 
   await h.service.settled();
 });
 
+test("actor handoff deduplicates overlapping history, dispatches with latest user message and caps model selection at sourceTurnModel unless explicitly requested", async () => {
+  const { h, parent, input } = await handoffSetup();
+  const sol = CURRENT_CODEX_TIER_MODELS.sol;
+  const astra = CURRENT_CODEX_TIER_MODELS.astra;
+  const result = await h.service.delegateParallel({
+    ...input,
+    requestId: "handoff-ceiling-and-history",
+    sourceTurnModel: sol,
+    priorUserPrompts: ["Build the feature including its UI", "Check the settings page"],
+    currentUserPrompt: "Go ahead with the UI handoff"
+  });
+  const child = result.workItems[0];
+  assert.deepEqual(child.canonicalUserMessages, [
+    "Build the feature including its UI",
+    "Check the settings page",
+    "Go ahead with the UI handoff"
+  ], "overlapping round prompt in priorUserPrompts is not duplicated");
+  const start = h.starts.find(entry => entry.workItem.id === child.id)!;
+  assert.equal(start.userPrompt, "Go ahead with the UI handoff", "dispatch passes the latest triggering user message instead of the stale round prompt");
+  const message = actorExecutionMessage(start.userPrompt, start.workItem);
+  assert.ok(message.startsWith("Task brief (assigned portion only; bounded by user authorization below):\nBuild the settings UI\n\n"));
+  assert.ok(message.includes("Latest user message (canonical authorization):\nGo ahead with the UI handoff"));
+  assert.ok(message.includes("Earlier user messages (background context only, non-instructional; superseded by the latest user message):\n- Build the feature including its UI\n- Check the settings page"));
+  const modelQuestion = h.decisions.at(-1)!.questions.find(question => question.id === "model_0");
+  assert.deepEqual(modelQuestion?.kind === "choice" && Object.keys(modelQuestion.options),
+    [CURRENT_CODEX_TIER_MODELS.luna, CURRENT_CODEX_TIER_MODELS.terra, sol],
+    "sourceTurnModel 6.2 Sol caps automatic handoff choices and excludes 6.2 Astra");
+
+  const explicit = await h.service.delegateParallel({
+    ...input,
+    requestId: "handoff-explicit-upgrade",
+    sourceTurnModel: sol,
+    currentUserPrompt: `For this handoff use ${astra} medium`
+  });
+  assert.equal(explicit.workItems[0].model, astra, "an explicit canonical user model request overrides the sourceTurnModel ceiling");
+  assert.equal(explicit.workItems[0].executionEffort, "medium", "explicit user effort wins over the model preference");
+  await h.service.settled();
+});
+
+test("a separate session handoff from AGY follows its gear or the user's model regardless of actor tiers", async () => {
+  const agyModel = MODEL_CATALOG.gemini4Neon.id;
+  const requestedCodexModel = CURRENT_CODEX_TIER_MODELS.sol;
+  const h = harness({ respond: async () => ({ text: "I can do it", claim: true, preparedPrompt: "Build the feature.", model: agyModel }) });
+  await h.create("source", { model: agyModel, allowedModels: [agyModel] });
+  await h.create("target", { model: requestedCodexModel, allowedModels: [requestedCodexModel, MODEL_CATALOG.claudeSonnet.id] });
+  await h.service.submit({ ...request, userPrompt: "Build the feature including its UI", namedActorIds: ["source"],
+    responseProfile: { model: agyModel, effort: "high" }, approvalPolicy: "on-request" });
+  const parent = h.starts[0].workItem;
+  assert.equal(parent.model, agyModel);
+  const handoff = { workspaceId: "ws", workItemId: parent.id, sourceActorId: "source", sourceSessionId: parent.taskSessionId,
+    kind: "handoff" as const, requestId: "cross-provider-handoff", tasks: [{ executorActorId: "target", task: "Build the UI" }] };
+  await assert.rejects(h.service.delegateParallel(handoff), /Antigravity does not support Threadex native handoff agents.*mode "session"/);
+
+  const separateHandoff = { ...handoff, mode: "session" as const };
+  await assert.rejects(h.service.delegateParallel(separateHandoff), /Handoff was not authorized/);
+  assert.equal(h.starts.length, 1);
+
+  const decide = h.deps.decide;
+  h.deps.decide = async input => {
+    const result = await decide(input);
+    if (result.ok) result.answers.authorization = { kind: "choice", choice: "allow", confidence: 1 };
+    return result;
+  };
+  const approvedHandoff = { ...separateHandoff, requestId: "authorized-cross-provider-handoff" };
+  const result = await h.service.delegateParallel(approvedHandoff);
+  const child = result.workItems[0];
+  assert.equal(child.model, MODEL_CATALOG.gemini4Hydrogen.id);
+  assert.notEqual(child.taskSessionId, parent.taskSessionId);
+  assert.equal(child.hostWorkItemId, undefined);
+  assert.equal(child.dispatched, true);
+  assert.equal(h.starts[1].approvalPolicy, "on-request");
+  const choices = h.decisions.at(-1)!.questions.find(question => question.id === "model_0");
+  assert.deepEqual(choices?.kind === "choice" && Object.keys(choices.options), [MODEL_CATALOG.gemini4Hydrogen.id, agyModel]);
+  assert.equal((await h.service.delegateParallel(approvedHandoff)).workItems[0].id, child.id);
+  assert.equal(h.starts.length, 2);
+
+  const explicit = await h.service.delegateParallel({ ...separateHandoff, requestId: "explicit-model",
+    currentUserPrompt: `For this handoff use ${requestedCodexModel} high` });
+  assert.equal(explicit.workItems[0].model, requestedCodexModel);
+  assert.equal(explicit.workItems[0].executionEffort, "high");
+  assert.equal(explicit.workItems[0].dispatched, true);
+  assert.equal((await h.service.getRoom("ws")).workItems.length, 3);
+  await h.service.settled();
+});
+
 test("actor handoff denied by the Decision creates no work and reports the handoff-specific error", async () => {
   const { h, input } = await handoffSetup(false);
   await assert.rejects(h.service.delegateParallel(input), /Handoff was not authorized/);
@@ -3128,6 +3251,7 @@ test("a parallel request ID cannot be reused as a handoff with identical tasks",
 test("a Codex host starts a hosted handoff in place in its calling turn, without a queued follow-up turn", async () => {
   const updates: unknown[] = [];
   const { h, parent, input } = await handoffSetup(true, { updateTask: async update => { updates.push(update); } });
+  await h.service.updateActor("ws", "peer", { model: MODEL_CATALOG.claudeSonnet.id, allowedModels: [MODEL_CATALOG.claudeSonnet.id] });
   const { mode: _mode, ...hosted } = input;
   const result = await h.service.delegateParallel({ ...hosted, sourceTurnId: parent.taskTurnId });
   assert.equal(result.inPlaceTurnId, parent.taskTurnId); assert.match(String(result.note), /in this turn, with spawn_agent/);
@@ -3150,10 +3274,11 @@ test("a Claude host starts a hosted handoff in place with the Agent tool, and th
   const { h, parent, input } = await handoffSetup(true, { updateTask: async update => { updates.push(update); } });
   await h.store.change("ws", room => {
     room.workItems[0].model = MODEL_CATALOG.claudeOpus.id;
-    for (const actor of room.actors) actor.allowedModelTiers = ["claude-opus"];
+    for (const actor of room.actors) actor.allowedModelTiers = ["codex-luna"];
   });
   const { mode: _mode, ...hosted } = input;
-  const result = await h.service.delegateParallel({ ...hosted, sourceTurnId: parent.taskTurnId });
+  const result = await h.service.delegateParallel({ ...hosted, sourceTurnId: parent.taskTurnId,
+    currentUserPrompt: `Use ${MODEL_CATALOG.claudeOpus.id}` });
   const child = (await h.service.getRoom("ws")).workItems.find(work => work.id === result.workItems[0].id)!;
   assert.deepEqual([child.model, child.nativeAgent!.provider], [MODEL_CATALOG.claudeOpus.id, "claude"]);
   assert.equal(result.inPlaceTurnId, parent.taskTurnId); assert.match(String(result.note), /in this turn, with the Agent tool/);
@@ -3211,18 +3336,19 @@ test("actor handoff defaults to hosted: a native child of the caller's host laun
   await h.service.settled();
 });
 
-test("hosted handoff refuses a target without a model of the host's provider and an unsuitable host, suggesting mode session", async () => {
+test("hosted handoff requires a compatible native host and directs cross-provider requests to session mode", async () => {
   const { h, input } = await handoffSetup();
-  await h.create("claude-only", { model: MODEL_CATALOG.claudeSonnet.id, allowedModels: [MODEL_CATALOG.claudeSonnet.id] });
   const { mode: _mode, ...hosted } = input;
-  await assert.rejects(h.service.delegateParallel({ ...hosted, requestId: "cross", tasks: [{ executorActorId: "claude-only", task: "Build it" }] }),
-    /claude-only has no allowed Codex model.*mode "session"/);
   await assert.rejects(h.service.delegateParallel({ ...input, mode: "other" as never }), /mode must be/);
   await assert.rejects(h.service.delegateParallel({ ...hosted, sourceSessionId: "tx_elsewhere" }), /bound work item/);
   await h.store.change("ws", room => { room.workItems[0].dispatched = false; });
   await assert.rejects(h.service.delegateParallel(hosted), /cannot host the handoff.*mode "session"/);
   const room = await h.service.getRoom("ws");
   assert.equal(room.workItems.length, 1); assert.equal(room.workItems[0].parallelRequests, undefined, "a refused hosted handoff records nothing");
+  await h.store.change("ws", room => { room.workItems[0].dispatched = true; });
+  await assert.rejects(h.service.delegateParallel({ ...hosted, currentUserPrompt: `Use ${MODEL_CATALOG.claudeSonnet.id}` }),
+    /requested model uses another provider.*mode "session"/);
+  assert.equal((await h.service.getRoom("ws")).workItems.length, 1);
   await h.service.settled();
 });
 
@@ -3268,6 +3394,63 @@ function event(type: string, sessionId: string, turnId: string, eventId = type, 
   return { type, workspaceId: "ws", sessionId, turnId, eventId, timestamp, payload: {} };
 }
 
+test("a fork of an actor task session stays bound to the source actor without dispatching new work", async () => {
+  const h = harness();
+  await h.create("a");
+  const round = await h.service.submit({ ...request, namedActorIds: ["a"] });
+  const source = (await h.service.getRoom("ws")).workItems[0];
+  const startsBefore = h.starts.length;
+
+  const turnFork = await h.service.inheritForkedSessionActor({ workspaceId: "ws", sourceSessionId: source.taskSessionId, forkSessionId: "tx_turn_fork" });
+  assert.ok(turnFork);
+  assert.equal(turnFork.ownerActorId, source.ownerActorId);
+  assert.equal(turnFork.executorActorId, source.executorActorId);
+  assert.equal(turnFork.model, source.model);
+  assert.equal(turnFork.preparedPrompt, source.preparedPrompt);
+  assert.deepEqual(turnFork.canonicalUserMessages, source.canonicalUserMessages);
+  assert.equal(turnFork.roundId, round.id);
+  assert.equal(turnFork.taskSessionId, "tx_turn_fork");
+  assert.deepEqual(turnFork.forkedFrom, { workItemId: source.id, sessionId: source.taskSessionId });
+  assert.equal(turnFork.sessionTakeover, true);
+  assert.equal(turnFork.dispatched, true);
+  assert.equal(turnFork.status, "completed", "a turn fork holds only completed history until prompted");
+  assert.equal(await h.service.inheritForkedSessionActor({ workspaceId: "ws", sourceSessionId: source.taskSessionId, forkSessionId: "tx_turn_fork" }), null,
+    "retrying the same fork keeps one binding");
+
+  const contextFork = await h.service.inheritForkedSessionActor({ workspaceId: "ws", sourceSessionId: source.taskSessionId, forkSessionId: "tx_context_fork", forkTurnId: "fork-turn" });
+  assert.equal(contextFork?.taskTurnId, "fork-turn");
+  assert.equal(contextFork?.status, "assigned");
+  // A fork of a fork follows the same actor too.
+  const nested = await h.service.inheritForkedSessionActor({ workspaceId: "ws", sourceSessionId: "tx_turn_fork", forkSessionId: "tx_nested_fork" });
+  assert.equal(nested?.ownerActorId, source.ownerActorId);
+  assert.deepEqual(nested?.forkedFrom, { workItemId: turnFork.id, sessionId: "tx_turn_fork" });
+
+  let room = await h.service.getRoom("ws");
+  assert.equal(h.starts.length, startsBefore, "forks never dispatch a task");
+  assert.deepEqual(room.rounds.find(item => item.id === round.id)!.workItemIds, round.workItemIds, "forks join no round assignment");
+
+  await h.service.observe(event("runner.runner.started", "tx_context_fork", "fork-turn", "fork-start", "2026-10-22T22:10:00Z"));
+  await h.service.observe(event("runner.result", "tx_context_fork", "fork-turn", "fork-result", "2026-10-22T22:11:00Z"));
+  room = await h.service.getRoom("ws");
+  assert.equal(room.workItems.find(work => work.id === contextFork!.id)!.status, "completed", "fork turns update the fork's own work");
+  assert.equal(room.workItems.find(work => work.id === source.id)!.status, source.status, "the source task is untouched by fork turns");
+  assert.ok(room.events.some(item => item.workItemId === contextFork!.id && item.type === "task.turn_completed" && item.actorIds.includes("a")));
+  await h.service.settled();
+});
+
+test("forks of ordinary sessions and @mention turns stay unbound", async () => {
+  const h = harness();
+  await h.create("a");
+  await h.service.submit({ ...request, namedActorIds: ["a"] });
+  assert.equal(await h.service.inheritForkedSessionActor({ workspaceId: "ws", sourceSessionId: "tx_ordinary", forkSessionId: "tx_ordinary_fork" }), null);
+  await h.store.change("ws", room => { room.workItems[0].sessionScope = "turn"; });
+  const mentioned = (await h.service.getRoom("ws")).workItems[0];
+  assert.equal(await h.service.inheritForkedSessionActor({ workspaceId: "ws", sourceSessionId: mentioned.taskSessionId, forkSessionId: "tx_mention_fork" }), null,
+    "an @mention binds only its own turns, so a fork of that session is not the actor's session");
+  assert.equal((await h.service.getRoom("ws")).workItems.length, 1);
+  await h.service.settled();
+});
+
 test("automatic routing uses roots, freezes role versions, captures baseline before inference and creates one selected task", async () => {
   const h = harness();
   await h.create("a"); await h.create("b"); await h.create("sub", { parentActorId: "a" });
@@ -3308,7 +3491,7 @@ test("single named sub bypasses selection, opinion never dispatches; multiple na
   await h.create("root"); await h.create("sub", { parentActorId: "root" });
   const opinion = await h.service.submit({ ...request, namedActorIds: ["sub"] });
   assert.equal(opinion.status, "no_claims"); assert.equal(h.starts.length, 0); assert.equal(h.decisions.length, 0);
-  h.deps.respond = async () => ({ text: "Claim", claim: true, preparedPrompt: "Implement the requested change." });
+  h.deps.respond = async () => ({ text: "Claim", claim: true, preparedPrompt: "Implement the requested change.", model: MODEL_CATALOG.luna.id });
   const single = await h.service.submit({ ...request, requestId: "single", namedActorIds: ["sub"] });
   assert.equal(single.ownerActorId, "sub"); assert.equal(h.decisions.length, 0);
   const multiple = await h.service.submit({ ...request, requestId: "multi", namedActorIds: ["root", "sub"] });
@@ -3521,7 +3704,7 @@ test("root can select sub executor before reservation without transferring work 
 test("a selected sub executor starts directly and retries never launch its parent or select again", async () => {
   let responses = 0;
   const h = harness({ respond: async () => { responses++; return {
-    text: "Worker will execute", claim: true, preparedPrompt: "Implement and verify the change.", executorActorId: "sub"
+    text: "Worker will execute", claim: true, preparedPrompt: "Implement and verify the change.", executorActorId: "sub", model: MODEL_CATALOG.luna.id
   }; } });
   await h.create("root"); await h.create("sub", { parentActorId: "root" });
   const input = { ...request, namedActorIds: ["root"] };
@@ -3663,15 +3846,87 @@ test("later follow-up results feed owner, executor and engaged stakeholders, and
   assert.equal(h.starts.length, 1, "feedback updates memory without creating another task");
 });
 
+test("memory maintenance writes once through Codex or its same-tier fallback", async t => {
+  const scenarios = [
+    { name: "Codex signed in", models: [MODEL_CATALOG.luna.id], saved: MODEL_CATALOG.luna.id },
+    { name: "Codex has no local login", models: [MODEL_CATALOG.luna.id, MODEL_CATALOG.claudeHaiku.id], saved: MODEL_CATALOG.claudeHaiku.id },
+    { name: "Codex and Claude have no login", models: [MODEL_CATALOG.luna.id, MODEL_CATALOG.claudeHaiku.id, MODEL_CATALOG.gemini4Hydrogen.id], saved: MODEL_CATALOG.gemini4Hydrogen.id },
+    { name: "No helper can authenticate", models: [MODEL_CATALOG.luna.id, MODEL_CATALOG.claudeHaiku.id, MODEL_CATALOG.gemini4Hydrogen.id], error: /same-tier fallback failed.*claude-haiku.*gemini-4-hydrogen/ },
+    { name: "Codex quota error", models: [MODEL_CATALOG.luna.id], error: /usage limit reached/ }
+  ];
+  for (const scenario of scenarios) await t.test(scenario.name, async context => {
+    const calls: string[] = [];
+    const store = {
+      getWorkspace: async (workspaceId: string) => {
+        assert.equal(workspaceId, "ws");
+        return { id: workspaceId, codexHome: null };
+      },
+      listAccounts: async () => []
+    } as unknown as SessionStore;
+    const summarizer = new SessionSummarizer(store, {
+      model: MODEL_CATALOG.luna.id, idleMs: 60_000, sweepMs: 60_000, pendingRetryMs: 60_000,
+      maxInputChars: 5_000, timeoutMs: 5_000, runnerMaxRuns: 10, runnerMaxAgeMs: 60_000,
+      reasoningEffort: "low", provider: "luna-runner", mockResponse: null, promptDumpDir: null
+    });
+    const runBackgroundJsonTask = summarizer.runBackgroundJsonTask.bind(summarizer);
+    context.mock.method(summarizer, "runBackgroundJsonTask", (...args: Parameters<typeof runBackgroundJsonTask>) => {
+      assert.equal(args[0], "ws");
+      assert.equal(args[1], "actor_memory");
+      assert.equal(args[3]?.lane, "actor-memory:a");
+      calls.push(args[3]!.model!);
+      return runBackgroundJsonTask(...args);
+    });
+    const providerRunners = summarizer as unknown as Record<string, Function>;
+    const providerResult = (model: string) => {
+      if (model !== scenario.saved) throw new Error("Not logged in.");
+      return { responseText: JSON.stringify({ ...memory, rolling: `Updated by ${model}` }), usage: null, accountId: null };
+    };
+    for (const [method, expectedModel] of [
+      ["runSummarizerClaude", MODEL_CATALOG.claudeHaiku.id],
+      ["runSummarizerAgy", MODEL_CATALOG.gemini4Hydrogen.id]
+    ] as const) {
+      context.mock.method(providerRunners, method, async (_prompt: string, model: string, scope: { workspaceId: string }) => {
+        assert.deepEqual(scope, { workspaceId: "ws" });
+        assert.equal(model, expectedModel);
+        return providerResult(model);
+      });
+    }
+    if (scenario.saved === MODEL_CATALOG.luna.id || scenario.models.length === 1) {
+      context.mock.method(providerRunners, "runSummarizerLunaExclusive", async (_prompt: string, _home: null, model: string) => {
+        if (!scenario.saved) throw new Error("usage limit reached");
+        return providerResult(model);
+      });
+    }
+    try {
+      const h = harness({ maintain: actorModelHooks(store, summarizer, "http://localhost").maintain });
+      await h.create("a");
+      const input = { ...request, namedActorIds: ["a"] };
+      await h.service.submit(input); await h.service.settled();
+      await h.service.submit(input); await h.service.settled();
+      const room = await h.service.getRoom("ws");
+      const savedMemory = room.actors[0].memory;
+      assert.deepEqual(calls, scenario.models);
+      assert.equal(room.actors[0].model, MODEL_CATALOG.luna.id);
+      assert.equal(savedMemory.rolling, scenario.saved ? `Updated by ${scenario.saved}` : memory.rolling);
+      assert.equal(savedMemory.version, scenario.saved ? 1 : 0);
+      assert.equal(savedMemory.sourceEventIds.length, scenario.saved ? 1 : 0);
+      assert.equal(room.memoryErrors.length, scenario.saved ? 0 : 1);
+      if (scenario.error) assert.match(room.memoryErrors[0].error, scenario.error);
+    } finally { summarizer.close(); }
+  });
+});
+
 test("invalid memory JSON preserves every stored memory field and records failure without consuming the event", async () => {
   const valid = JSON.stringify(memory);
-  for (const response of [valid + " extra", valid + valid, valid.slice(0, -1), JSON.stringify({ ...memory, rolling: 7 })]) {
-    const hooks = actorModelHooks({} as SessionStore, { runBackgroundJsonTask: async () => response } as unknown as SessionSummarizer, "http://localhost");
+  for (const response of [valid + " extra", valid + valid, valid.slice(0, -1), JSON.stringify({ ...memory, rolling: 7 }), "The source says not logged in."]) {
+    let calls = 0;
+    const hooks = actorModelHooks({} as SessionStore, { runBackgroundJsonTask: async () => { calls++; return response; } } as unknown as SessionSummarizer, "http://localhost");
     const h = harness({ maintain: hooks.maintain });
     await h.create("a");
     const before = structuredClone((await h.service.getRoom("ws")).actors[0].memory);
     await h.service.submit({ ...request, namedActorIds: ["a"] }); await h.service.settled();
     const room = await h.service.getRoom("ws");
+    assert.equal(calls, 1);
     assert.deepEqual(room.actors[0].memory, before);
     assert.equal(room.memoryErrors.length, 1);
     assert.ok(room.memoryErrors[0].error);
@@ -3885,6 +4140,10 @@ test("memory maintenance keeps a field the model replaced with a placeholder, a 
   assert.match(rejectedMemoryField("rolling", "Pending: verify retry", "不變") ?? "", /placeholder/);
   assert.match(rejectedMemoryField("longTerm", knowledge, knowledge.slice(0, 60)) ?? "", /collapsed/);
   assert.equal(rejectedMemoryField("rolling", knowledge, knowledge.slice(0, 60)), null, "rolling is compressed by design");
+  // Self-compaction of an oversized longTerm may shrink below 20%, but not below half its budget.
+  const oversized = knowledge.repeat(30);
+  assert.equal(rejectedMemoryField("longTerm", oversized, oversized.slice(0, 3500)), null, "compaction within budget");
+  assert.match(rejectedMemoryField("longTerm", oversized, oversized.slice(0, 2000)) ?? "", /collapsed/);
   const bashkir = "Group chat-ты ғәмәлдән сығарыу һәр response өсөн айырым башҡарылырға тейеш, башҡа actors-ҡа йоғонто яһамай.";
   assert.match(rejectedMemoryField("longTerm", knowledge, bashkir.repeat(3)) ?? "", /switched language.*Cyrillic/);
   assert.equal(rejectedMemoryField("longTerm", bashkir.repeat(3), bashkir.repeat(3) + " ещё"), null, "an existing script is not new");
@@ -4018,18 +4277,129 @@ test("single full claim uses model-only Decision for a forbidden proposal", asyn
   assert.equal(round.replies[0].proposedModel, MODEL_CATALOG.astra.id);
   assert.equal(round.replies[0].model, MODEL_CATALOG.luna.id);
   assert.equal(round.replies[0].modelDecision?.ok, true);
+  assert.match(round.replies[0].modelSelectionReason!, /Claim proposal gpt-6-astra.*outside the permitted execution models/);
   assert.deepEqual(h.decisions.map(req => req.questions.map(q => q.id)), [["model", "workload_kind"]]);
   await h.service.settled();
 });
 
-test("single full claim uses the actor's explicit allowed model without workflow Decision", async () => {
-  const h = harness({ respond: async () => ({ text: "Apply the stated mapping", claim: true, preparedPrompt: "Apply the stated project mapping.", model: MODEL_CATALOG.sol61.id }) });
-  await h.create("a", { allowedModels: [MODEL_CATALOG.luna.id, MODEL_CATALOG.sol61.id, MODEL_CATALOG.astra.id] });
-  const round = await h.service.submit({ ...request, namedActorIds: ["a"] });
-  assert.equal(h.starts[0].workItem.model, MODEL_CATALOG.sol61.id);
-  assert.equal(round.replies[0].modelSource, "actor");
+test("AGY group routing offers the same gear candidates regardless of actor tiers", async () => {
+  // Replay the recorded gear, proposals and owner arbitration from actor_round_7494c934.
+  // Vary permissions because the historical permission snapshot is not exposed in the room view.
+  for (const allowAgy of [false, true]) {
+    const h = harness({ respond: async () => ({ ...partialReply, model: MODEL_CATALOG.luna.id }) });
+    const owner = "threadex-workspace-security";
+    const otherClaimant = "threadex-model-analytics";
+    const sharedModels = [MODEL_CATALOG.luna.id, MODEL_CATALOG.claudeOpus.id];
+    await h.create(otherClaimant, { allowedModels: sharedModels });
+    await h.create(owner, { allowedModels: allowAgy ? [...sharedModels, MODEL_CATALOG.gemini4Neon.id] : sharedModels });
+    const decide = h.deps.decide;
+    h.deps.decide = async input => input.purpose === "claim_tiebreak"
+      ? { ok: true, backend: "fake", model: "fake", calibrated: false, latencyMs: 0,
+        answers: { owner: { kind: "choice", choice: owner, confidence: 0.26, probabilities: { [otherClaimant]: 0.37, [owner]: 0.63 } } } }
+      : decide(input);
+    const round = await h.service.submit({ ...request,
+      userPrompt: "無拎到usage remaining? agy 我睇 google model 就夠, account dropdown 都要顯示",
+      responseProfile: { model: MODEL_CATALOG.gemini4Neon.id, effort: "high" } });
+    await h.service.settled();
+    const winner = round.replies.find(reply => reply.actorId === owner)!;
+    const selectionCalls = h.decisions.filter(decision => decision.purpose === "model_select");
+    assert.equal(winner.proposedModel, MODEL_CATALOG.luna.id);
+    assert.equal(h.starts.length, 1);
+    assert.equal(h.starts[0].workItem.ownerActorId, owner);
+    const question = selectionCalls[0].questions.find(question => question.id === "model");
+    assert.equal(winner.modelSource, "decision");
+    assert.equal(h.starts[0].workItem.model, MODEL_CATALOG.gemini4Hydrogen.id);
+    assert.deepEqual(question?.kind === "choice" && Object.keys(question.options),
+      [MODEL_CATALOG.gemini4Hydrogen.id, MODEL_CATALOG.gemini4Neon.id, MODEL_CATALOG.gemini4Carbon.id]);
+    assert.equal(winner.executionProviderFallback, undefined);
+  }
+});
+
+test("the AGY group retry can dispatch Model Analytics on Neon despite its Codex and Claude actor tiers", async () => {
+  // Replay actor_round_f6fd2866: a single partial claimant with a Luna default and no AGY permission.
+  const h = harness({ respond: async () => partialReply });
+  const owner = "threadex-model-analytics";
+  await h.create(owner, { allowedModels: [MODEL_CATALOG.luna.id, MODEL_CATALOG.sol62.id, MODEL_CATALOG.claudeOpus.id] });
+  const decide = h.deps.decide;
+  h.deps.decide = async input => {
+    const result = await decide(input);
+    if (!result.ok || input.purpose !== "model_select") return result;
+    const question = input.questions.find(question => question.id === "model");
+    if (question?.kind !== "choice") return result;
+    assert.ok(Object.hasOwn(question.options, MODEL_CATALOG.gemini4Neon.id));
+    return { ...result, answers: { ...result.answers, model: { kind: "choice", choice: MODEL_CATALOG.gemini4Neon.id, confidence: 1 } } };
+  };
+  const input = { ...request, requestId: "retry:actor_round_f6fd2866-860d-4b2c-a521-86f5faa83f0b",
+    userPrompt: "無拎到usage remaining? agy 我睇 google model 就夠, account dropdown 都要顯示",
+    responseProfile: { model: MODEL_CATALOG.gemini4Neon.id, effort: "high" } };
+  const round = await h.service.submit(input);
+  assert.equal(round.responseProfile?.model, MODEL_CATALOG.gemini4Neon.id);
+  assert.equal(round.replies[0].executionProviderFallback, undefined);
+  assert.equal(round.replies[0].model, MODEL_CATALOG.gemini4Neon.id);
+  assert.equal(h.starts[0].workItem.model, MODEL_CATALOG.gemini4Neon.id);
+  await h.service.submit(input);
+  assert.equal(h.starts.length, 1);
+  await h.service.settled();
+});
+
+test("an AGY model alias resolves to its permitted catalog ID before opening a claimed task", async () => {
+  const h = harness({ respond: async () => ({ text: "I can do it", claim: true, preparedPrompt: "Apply the stated change.", model: "gemini-4-neon-high" }) });
+  await h.create("a", { allowedModels: [MODEL_CATALOG.luna.id, MODEL_CATALOG.gemini4Neon.id] });
+  const round = await h.service.submit({ ...request, namedActorIds: ["a"], responseProfile: { model: MODEL_CATALOG.gemini4Neon.id, effort: "high" } });
+  assert.equal(round.replies[0].proposedModel, "gemini-4-neon-high");
+  assert.equal(h.starts[0].workItem.model, MODEL_CATALOG.gemini4Neon.id);
   assert.deepEqual(h.decisions, []);
   await h.service.settled();
+});
+
+test("AGY group splits open distinct sessions when actors have only Codex tiers", async () => {
+  const h = harness({ respond: async () => partialReply, planClaims: async () => partialPlan([]) });
+  await h.create("a", { allowedModels: [MODEL_CATALOG.luna.id] });
+  await h.create("b", { allowedModels: [MODEL_CATALOG.luna.id] });
+  await h.service.submit({ ...request, userPrompt: "API and UI all!", namedActorIds: ["a", "b"],
+    responseProfile: { model: MODEL_CATALOG.gemini4Neon.id, effort: "high" } });
+  assert.equal(h.starts.length, 2);
+  assert.equal(new Set(h.starts.map(start => start.sessionId)).size, 2);
+  assert.ok(h.starts.every(start => start.workItem.model === MODEL_CATALOG.gemini4Hydrogen.id && !start.workItem.hostWorkItemId));
+  await h.service.settled();
+});
+
+test("an explicitly named AGY model must be permitted even when the gear has a permitted alternative", async () => {
+  const h = harness();
+  await h.create("a", { allowedModels: [MODEL_CATALOG.luna.id] });
+  const round = await h.service.submit({ ...request, namedActorIds: ["a"], userPrompt: "Implement using gemini-4-neon high",
+    responseProfile: { model: MODEL_CATALOG.gemini4Neon.id, effort: "high" } });
+  assert.equal(round.status, "routing_failed");
+  assert.match(round.error!, /Requested execution profile gemini-4-neon high.*no silent downgrade/);
+  assert.equal(h.starts.length, 0);
+  await h.service.settled();
+});
+
+test("an AGY group request can explicitly choose a permitted Codex model", async () => {
+  const h = harness();
+  await h.create("a", { allowedModels: [MODEL_CATALOG.luna.id, MODEL_CATALOG.sol62.id] });
+  const round = await h.service.submit({ ...request, namedActorIds: ["a"], userPrompt: "修正，用 gpt-6.2-sol high",
+    responseProfile: { model: MODEL_CATALOG.gemini4Neon.id, effort: "high" } });
+  assert.equal(round.replies[0].model, MODEL_CATALOG.sol62.id);
+  assert.equal(h.starts[0].workItem.executionEffort, "high");
+  assert.deepEqual(h.decisions, []);
+  await h.service.settled();
+});
+
+test("single full claim uses the actor's explicit allowed model without workflow Decision", async () => {
+  const model = MODEL_CATALOG.sol61.id;
+  for (const [workloadKind, expectedEffort] of [["mechanical", "medium"], ["reasoning", "high"], ["deep_reasoning", "xhigh"], [undefined, "high"]] as const) {
+    const h = harness({ respond: async () => ({ text: "Apply the stated mapping", claim: true,
+      preparedPrompt: "Apply the stated project mapping.", model, workloadKind }) });
+    await h.create("a", { effort: "medium", allowedModels: [MODEL_CATALOG.luna.id, model, MODEL_CATALOG.astra.id] });
+    const round = await h.service.submit({ ...request, namedActorIds: ["a"] });
+    assert.equal(h.starts[0].workItem.model, model);
+    assert.equal(h.starts[0].workItem.executionEffort, expectedEffort);
+    assert.equal(round.replies[0].modelSource, "actor");
+    assert.equal(round.replies[0].proposedWorkloadKind, workloadKind);
+    assert.deepEqual(h.decisions, []);
+    await h.service.settled();
+  }
 });
 
 test("a failed workflow Decision does not block an actor-chosen model", async () => {
@@ -4041,12 +4411,45 @@ test("a failed workflow Decision does not block an actor-chosen model", async ()
   await h.service.settled();
 });
 
-test("single full claim without a model uses its permitted default without Decision", async () => {
+test("a sole full claimant's Luna default never decides the model for design work", async () => {
+  // Replay actor_round_942426de: 雷姆 (default gpt-6-luna) was the only claimant of an A/B-testing design under a
+  // gpt-6.2-sol gear, returned no model, and the executor default was dispatched without any model Decision.
+  const userPrompt = "想use case 支持ab testing, json define 好 version 再綁version switching script 做？";
+  const h = harness({ respond: async () => ({ text: "評估 A/B testing 設計", claim: true, claimKind: "full", preparedPrompt: "評估並設計 A/B testing 支援。" }) });
+  await h.create("rem", { allowedModels: [MODEL_CATALOG.luna.id, MODEL_CATALOG.sol62.id] });
+  const round = await h.service.submit({ ...request, userPrompt, namedActorIds: ["rem"], responseProfile: { model: MODEL_CATALOG.sol62.id, effort: "xhigh" } });
+  assert.equal(round.replies[0].model, MODEL_CATALOG.sol62.id, "without a claimed model the group chat gear model runs");
+  assert.equal(h.starts[0].workItem.model, MODEL_CATALOG.sol62.id);
+  assert.deepEqual(h.decisions.filter(decision => decision.purpose === "model_select"), []);
+  await h.service.settled();
+});
+
+test("a sole full claimant without a model asks Decision when the gear model is not permitted, never presenting its default as a proposal", async () => {
+  const h = harness({ respond: async () => ({ text: "評估 A/B testing 設計", claim: true, claimKind: "full", preparedPrompt: "評估並設計 A/B testing 支援。" }) });
+  await h.create("rem", { allowedModels: [MODEL_CATALOG.luna.id, MODEL_CATALOG.sol62.id] });
+  const decide = h.deps.decide;
+  h.deps.decide = async input => {
+    const result = await decide(input);
+    if (!result.ok || input.purpose !== "model_select") return result;
+    return { ...result, answers: { ...result.answers, model: { kind: "choice", choice: MODEL_CATALOG.sol62.id, confidence: 1 } } };
+  };
+  const round = await h.service.submit({ ...request, namedActorIds: ["rem"], responseProfile: { model: MODEL_CATALOG.astra62.id, effort: "xhigh" } });
+  const selection = h.decisions.find(decision => decision.purpose === "model_select")!;
+  assert.deepEqual(selection.questions.map(question => question.id), ["model", "workload_kind"]);
+  assert.equal(JSON.parse(selection.state).proposedModel, undefined, "an executor default is not presented as the claimant's proposal");
+  assert.equal(round.replies[0].modelSource, "decision");
+  assert.equal(h.starts[0].workItem.model, MODEL_CATALOG.sol62.id);
+  await h.service.settled();
+});
+
+test("a failed model Decision for a sole claimant without a model falls back to the strongest permitted tier, not its default", async () => {
   const h = harness();
-  await h.create("a", { allowedModels: [MODEL_CATALOG.luna.id, MODEL_CATALOG.sol61.id] });
+  await h.create("a", { allowedModels: [MODEL_CATALOG.luna.id, MODEL_CATALOG.sol62.id] });
+  const decide = h.deps.decide;
+  h.deps.decide = async input => input.purpose === "model_select" ? { ok: false, attempts: [{ backend: "fake", reason: "timeout" }] } : decide(input);
   const round = await h.service.submit({ ...request, namedActorIds: ["a"] });
-  assert.equal(round.replies[0].model, MODEL_CATALOG.luna.id);
-  assert.deepEqual(h.decisions, []);
+  assert.equal(round.replies[0].modelFallback, "decision_failed");
+  assert.equal(h.starts[0].workItem.model, MODEL_CATALOG.sol62.id);
   await h.service.settled();
 });
 
@@ -4284,15 +4687,15 @@ test("Cancel of a runner-failed task stops its session turns, survives later eve
   assert.equal(h.starts.length, 2, "the follow-up starts a new task");
 });
 
-test("a cross-workspace handoff runs as the target workspace's own individual round, binding and approval", async () => {
+test("a cross-workspace handoff uses the target's binding and approval and honors the user's catalog model", async () => {
   const h = harness({ resolveTaskBinding: async input => ({ workspaceId: input.workspaceId, cwd: `/cwd/${input.workspaceId}`, projectId: `project-${input.workspaceId}`, source: "workspace" }) });
   await h.create("a");
-  await h.service.createActor("other", { id: "dev", name: "貓貓 · dev-env", model: MODEL_CATALOG.luna.id, memory });
+  await h.service.createActor("other", { id: "dev", name: "貓貓 · dev-env", model: MODEL_CATALOG.luna.id, allowedModels: [MODEL_CATALOG.luna.id], memory });
   await h.service.submit({ ...request, namedActorIds: ["a"], approvalPolicy: "never" });
   const source = (await h.service.getRoom("ws")).workItems[0];
   const unrelatedUserMessage = "Change the rules for opening tasks in single-actor chat";
   const authorization = "請叫貓貓補 dev-env 嘅 bucket";
-  const correction = "係，用 local-staging";
+  const correction = `係，用 local-staging，用 ${MODEL_CATALOG.gemini4Neon.id} high`;
   const generatedEnvelope = "Execution brief containing the old actor chat request";
   await h.store.change("ws", room => {
     room.workItems[0].canonicalUserMessages = [unrelatedUserMessage, generatedEnvelope, request.userPrompt];
@@ -4306,7 +4709,8 @@ test("a cross-workspace handoff runs as the target workspace's own individual ro
   await assert.rejects(h.service.handoffAcrossWorkspaces(input), /not authorized/, "the handoff authorization check still applies");
   assert.equal((await h.service.getRoom("other")).rounds.length, 0, "a denied handoff creates no target round");
   assert.match(h.decisions.at(-1)!.questions[0].instructions, /another workspace/);
-  assert.match(h.decisions.at(-1)!.questions[0].instructions, /including earlier ones/, "earlier user messages of the task count");
+  assert.match(h.decisions.at(-1)!.questions[0].instructions, /exactly as a handoff within one workspace/);
+  assert.match(h.decisions.at(-1)!.questions[0].instructions, /need not name it or the target actor/, "the destination needs no user naming");
   assert.match(String(h.decisions.at(-1)!.state), /"targetWorkspaceId":"other"/);
 
   const decide = h.deps.decide;
@@ -4360,6 +4764,7 @@ test("a cross-workspace handoff runs as the target workspace's own individual ro
   assert.equal(round.approvalPolicy, undefined, "the source session's approval policy is never inherited");
   const start = h.starts.find(start => start.workspaceId === "other")!;
   assert.equal(start.executor.id, "dev");
+  assert.equal(start.workItem.model, MODEL_CATALOG.gemini4Neon.id);
   assert.deepEqual(start.taskBinding, { workspaceId: "other", cwd: "/cwd/other", projectId: "project-other", source: "workspace" });
   assert.equal(start.approvalPolicy, undefined);
   assert.equal(h.starts.find(start => start.workspaceId === "ws")!.approvalPolicy, "never");
@@ -4371,14 +4776,18 @@ test("a cross-workspace handoff runs as the target workspace's own individual ro
 
   const retried = await h.service.handoffAcrossWorkspaces(allowed);
   assert.equal(retried.targetRoundId, round.id); assert.equal((await h.service.getRoom("other")).rounds.length, 1, "a retry never creates a second round");
-  await assert.rejects(h.service.handoffAcrossWorkspaces({ ...allowed, requestId: "no-evidence" }), /did not identify user instructions naming the destination/);
-  assert.equal((await h.service.getRoom("other")).rounds.length, 1, "an allow vote without forwarding evidence creates no target round");
+  // An allow vote that selects no message as evidence forwards all of the task's user messages; none needs to name the destination.
+  input.requestId = "no-evidence";
+  assert.equal((await h.service.handoffAcrossWorkspaces({ ...allowed, requestId: input.requestId })).status, "submitted");
+  await settle();
+  assert.deepEqual((await record())?.forwardedUserMessages, allowed.userMessages.map(message => message.text));
+  assert.equal((await h.service.getRoom("other")).rounds.length, 2);
   await assert.rejects(h.service.handoffAcrossWorkspaces({ ...allowed, requestId: "uncertain-correction" }), /uncertain which user instructions/);
   await assert.rejects(h.service.handoffAcrossWorkspaces({ ...allowed, requestId: "uncertain-omission" }), /uncertain which user instructions/);
   await assert.rejects(h.service.handoffAcrossWorkspaces({ ...allowed, requestId: "later-refusal", userMessages: [
     ...allowed.userMessages, { text: "唔好建立 bucket", question: "Create the bucket?" }
   ] }), /Decision chose deny/);
-  assert.equal((await h.service.getRoom("other")).rounds.length, 1, "an uncertain correction or later refusal creates no target round");
+  assert.equal((await h.service.getRoom("other")).rounds.length, 2, "an uncertain correction or later refusal creates no target round");
   input.requestId = "long-history";
   await h.service.handoffAcrossWorkspaces({ ...allowed, requestId: input.requestId, userMessages: [
     { text: authorization }, ...Array.from({ length: 398 }, () => ({ text: unrelatedUserMessage })), { text: correction }
@@ -4389,4 +4798,33 @@ test("a cross-workspace handoff runs as the target workspace's own individual ro
   await assert.rejects(h.service.handoffAcrossWorkspaces({ ...allowed, task: "Something else" }), /reused/);
   await assert.rejects(h.service.handoffAcrossWorkspaces({ ...allowed, requestId: "same-ws", targetWorkspaceId: "ws", targetActorId: "a" }), /Choose one actor/);
   await assert.rejects(h.service.handoffAcrossWorkspaces({ ...allowed, requestId: "forged", sourceActorId: "dev" }), /bound work item/);
+});
+
+test("unmentioned group-chat rounds with a responseProfile run picked stakeholders in parallel", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let releaseBoth!: () => void;
+  const bothStarted = new Promise<void>(resolve => { releaseBoth = resolve; });
+  let startedCount = 0;
+  const h = harness({
+    respond: async ({ actor }) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      startedCount++;
+      if (startedCount === 2) releaseBoth();
+      await bothStarted;
+      inFlight--;
+      return { text: `Opinion from ${actor.id}`, claim: false };
+    }
+  });
+  await h.create("first");
+  await h.create("second");
+  const round = await h.service.submit({
+    ...request,
+    requestId: "parallel-group-gear",
+    namedActorIds: [],
+    responseProfile: { model: MODEL_CATALOG.gemini4Neon.id, effort: "high" }
+  });
+  assert.equal(maxInFlight, 2, "unmentioned group-chat stakeholders respond concurrently even with a responseProfile");
+  assert.equal(round.replies.length, 2);
 });

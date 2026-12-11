@@ -1,3 +1,35 @@
+@font-face {
+  font-family: "OpenMono Nerd";
+  src: url("/fonts/openmono-nerd/OpenMonoNerd-Regular.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "OpenMono Nerd";
+  src: url("/fonts/openmono-nerd/OpenMonoNerd-Bold.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "OpenMono Nerd";
+  src: url("/fonts/openmono-nerd/OpenMonoNerd-Italic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "OpenMono Nerd";
+  src: url("/fonts/openmono-nerd/OpenMonoNerd-BoldItalic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 700;
+  font-display: swap;
+}
+
 :root {
   --sidebar-width: clamp(260px, 24vw, 320px);
   --workspace-header-height: 38px;
@@ -294,6 +326,26 @@ button {
   white-space: nowrap;
 }
 
+/* GPT / CC / AGY remaining quota; the full breakdown stays in the title and dropdown. */
+.header-account-control > .header-account-quota-groups {
+  width: auto;
+  max-width: clamp(240px, 34vw, 420px);
+}
+
+.header-account-quota-group + .header-account-quota-group::before {
+  content: " · ";
+  color: #94a3b8;
+}
+
+.header-account-quota-group[data-group="gpt"] { color: #475569; }
+.header-account-quota-group[data-group="cc"] { color: #c2410c; }
+.header-account-quota-group[data-group="agy"] { color: #1d4ed8; }
+.header-account-quota-group[data-group="kiro"] { color: #7c3aed; }
+
+.header-account-quota-group[data-unavailable="true"] {
+  opacity: 0.55;
+}
+
 .header-account-control:hover,
 .header-account-control[aria-expanded="true"] {
   background: #dbeafe;
@@ -438,7 +490,9 @@ button {
   font-size: 11px;
 }
 
-.account-popover-reset > button {
+.account-popover-reset > button,
+.account-popover-reset-confirm,
+.account-popover-reset-cancel {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -450,6 +504,32 @@ button {
   cursor: pointer;
   font-size: 10px;
   font-weight: 700;
+  white-space: nowrap;
+}
+
+.account-popover-reset-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.account-popover-reset-cancel {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+}
+
+.account-popover-reset-cancel:hover {
+  background: #f8fafc;
+}
+
+.account-popover-reset-confirm {
+  background: #dc2626;
+}
+
+.account-popover-reset-confirm:hover {
+  background: #b91c1c;
 }
 
 .account-popover-reset > button:disabled {
@@ -461,6 +541,24 @@ button {
 .account-popover-reset svg {
   width: 12px;
   height: 12px;
+}
+
+.account-popover-reset-feedback {
+  margin: -4px 13px 10px;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.account-popover-reset-feedback[data-tone="error"] {
+  color: #b91c1c;
+}
+
+.account-popover-reset-feedback[data-tone="info"] {
+  color: #475569;
+}
+
+.account-popover-reset-feedback[data-tone="success"] {
+  color: #15803d;
 }
 
 .account-popover-error {

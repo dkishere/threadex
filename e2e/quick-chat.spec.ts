@@ -13,11 +13,15 @@ test("Quick Chat selects a session and sends an immutable ChatGPT preset", async
   await expect(page.getByLabel("Quick Chat account")).toHaveValue("account-a");
   await page.getByLabel("Quick Chat session").selectOption("session-a");
   await expect(page.getByText("Earlier reply")).toBeVisible();
+  const send = page.getByRole("button", { name: "Send quick chat" });
+  await expect(send).toBeDisabled();
+  await expect(send).toHaveAttribute("title", "Enter a message.");
   await page.locator(".composer-gear-radio").filter({hasText:"Thinking"}).click();
   await expect(page.getByRole("radio", {name:"Thinking",exact:true})).toBeChecked();
   await expect(page.locator(".composer-gear-edit")).toHaveCount(0);
   await page.getByRole("textbox").fill("Hello from the panel");
-  await page.getByRole("button", {name:"Send quick chat"}).click();
+  await expect(send).toHaveAttribute("title", "Send quick chat");
+  await send.click();
   await expect(page.getByText("Quick reply")).toBeVisible();
   expect(sent).toEqual({accountId:"account-a",sessionId:"session-a",model:"thinking",prompt:"Hello from the panel"});
   await page.getByRole("button", {name:"New quick chat"}).click();
@@ -31,4 +35,5 @@ test("Quick Chat shows connection errors and prevents sends without an App accou
   await expect(page.getByRole("alert")).toContainText("background connection is unavailable");
   await page.getByRole("textbox").fill("Keep this draft");
   await expect(page.getByRole("button", {name:"Send quick chat"})).toBeDisabled();
+  await expect(page.getByRole("button", {name:"Send quick chat"})).toHaveAttribute("title", "Select a Quick Chat account.");
 });

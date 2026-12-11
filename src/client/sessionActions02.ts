@@ -306,7 +306,7 @@ export function applyTodoSnapshotForSession(ctx, targetSessionId, todo) {
 }
 
 export async function handleDurableEvent(ctx, event) {
-    const { activeTurnIdRef, applyDeveloperInstructionsToTurn, applyLiveItemToMessage, approvalEventToLiveItem, eventStore, finalizeTerminalAssistantMessage, loadWorkspaceSnapshot, markTurnFinished, readRecord, readStringField, reconnectRunner, reconnectingTurnIdsRef, refreshSelectedSessionSnapshot, removePendingApprovalItem, scheduleLoadSessions, sessionIdRef, setActiveTurnId, setMessages, setPendingApprovalItems, setPendingApprovalSessionIds, setSessionExecutionStatuses, setSessionTodo, streamTargetsRef, upsertPendingApprovalItem, viewKeyRef } = ctx;
+    const { activeTurnIdRef, addSteerMessage, applyDeveloperInstructionsToTurn, applyLiveItemToMessage, approvalEventToLiveItem, eventStore, finalizeTerminalAssistantMessage, loadWorkspaceSnapshot, markTurnFinished, readRecord, readStringField, reconnectRunner, reconnectingTurnIdsRef, refreshSelectedSessionSnapshot, removePendingApprovalItem, scheduleLoadSessions, sessionIdRef, setActiveTurnId, setMessages, setPendingApprovalItems, setPendingApprovalSessionIds, setSessionExecutionStatuses, setSessionTodo, streamTargetsRef, upsertPendingApprovalItem, viewKeyRef } = ctx;
         if (event.type === "workspace.created" || event.type === "workspace.switched") {
             await loadWorkspaceSnapshot({ preserveSelectedSession: true });
             return;
@@ -419,6 +419,17 @@ export async function handleDurableEvent(ctx, event) {
         }
         if (event.type === "runner.developer_instructions") {
             applyDeveloperInstructionsToTurn(event.turnId, event.payload);
+            return;
+        }
+        if (event.type === "runner.steer") {
+            const payload = readRecord(event.payload);
+            const id = readStringField(payload, "id");
+            const content = readStringField(payload, "content");
+            const origin = readStringField(payload, "origin") ?? undefined;
+            if (event.sessionId && event.turnId && id && content && addSteerMessage) {
+                const attachments = Array.isArray(payload?.attachments) ? payload.attachments : undefined;
+                addSteerMessage(event.sessionId, event.turnId, content, attachments, event.timestamp ?? new Date().toISOString(), payload?.forcePlan === true, id, false, origin);
+            }
             return;
         }
         const terminal = isTerminalRunnerDurableEvent(event);

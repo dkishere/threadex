@@ -13,6 +13,18 @@ test("slash-prefixed Windows report output renders as an in-app image preview", 
   assert.doesNotMatch(html, /target="_blank"/);
 });
 import { JsonFileViewer, MarkdownContent, MarkdownWorkspaceContext } from "./MarkdownContent";
+import reviewExample from "../../skills/threadex-code-review/example.json" with { type: "json" };
+
+test("versioned code review files open in the findings viewer and malformed reports stay inspectable", () => {
+  const renderFile = (value: unknown) => renderToStaticMarkup(
+    React.createElement(JsonFileViewer, { content: JSON.stringify(value) })
+  );
+  assert.match(renderFile(reviewExample), /aria-label="Code review report"/);
+  const malformed = { ...reviewExample, findings: [null] };
+  assert.match(renderFile(malformed), /aria-label="JSON file preview"/);
+  const markdown = ["```json", JSON.stringify(malformed), "```"].join("\n");
+  assert.match(renderToStaticMarkup(React.createElement(MarkdownContent, { children: markdown })), /class="markdown-code-block"/);
+});
 
 test("file links use the displayed session context without URL query parameters", () => {
   const render = (sessionId: string) => renderToStaticMarkup(React.createElement(
@@ -34,7 +46,7 @@ test("renders Codex follow-up suggestions as buttons while preserving code and i
   const render = (children: string) => renderToStaticMarkup(React.createElement(MarkdownContent, { children }));
   assert.match(render(directive), /<button[^>]*>Review priority-60 sessions<\/button>/);
   assert.doesNotMatch(render(`\`${directive}\``), /<button/);
-  assert.doesNotMatch(render(`\`\`\`\n${directive}\n\`\`\``), /<button/);
+  assert.doesNotMatch(render(`\`\`\`\n${directive}\n\`\`\``), /class="codex-followup"/);
   assert.doesNotMatch(render(directive.slice(0, -1)), /<button/);
   assert.doesNotMatch(render(':codex-followup[Empty]{prompt=" "}'), /<button/);
 });
@@ -75,6 +87,33 @@ test("HTML links offer a separate new-tab preview icon", () => {
   assert.match(html, /aria-label="Open HTML preview in new tab"/);
   assert.match(html, /href="\/api\/workspaces\/html\/active\/none\/windows\/C%3A\/AI\/head\/report.html"/);
   assert.match(html, /target="_blank"/);
+});
+
+test("renders stored visualize references as sandboxed HTML previews for the displayed session", () => {
+  const reference = 'visualize{"path":"/project/output/case tree.html","title":"View → Case","mode":"wide"}';
+  const html = renderToStaticMarkup(React.createElement(MarkdownWorkspaceContext.Provider,
+    { value: { workspaceId: "threadex", sessionId: "tx_preview" } },
+    React.createElement(MarkdownContent, { children: `Before\n\n${reference}\n\nAfter` })));
+  assert.match(html, /<p>Before<\/p>.*<iframe/s);
+  assert.match(html, /<\/iframe>.*<p>After<\/p>/s);
+  assert.match(html, /src="\/api\/workspaces\/html\/threadex\/tx_preview\/posix\/project\/output\/case%20tree.html"/);
+  assert.match(html, /title="View → Case"/);
+  assert.match(html, /sandbox="allow-scripts"/);
+  assert.match(html, /markdown-visualization-wide/);
+  assert.doesNotMatch(html, /visualize/);
+});
+
+test("keeps invalid, remote and code-block visualize references as text", () => {
+  const reference = 'visualize{"path":"/project/sample.html"}';
+  const render = (children: string) => renderToStaticMarkup(React.createElement(MarkdownContent, { children }));
+  assert.match(render(reference), /title="Visualization"/);
+  for (const source of [reference.slice(0, -1), reference.replace("/project/", "https://example.com/"),
+    reference.replace("/project/", "//example.com/"), reference.replace(".html", ".txt"),
+    `\`${reference}\``, `\`\`\`\n${reference}\n\`\`\``]) {
+    const html = render(source);
+    assert.doesNotMatch(html, /<iframe/);
+    assert.match(html, /visualize/);
+  }
 });
 
 test("renders non-image workspace links as popup triggers", () => {

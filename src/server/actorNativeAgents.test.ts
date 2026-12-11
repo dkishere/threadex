@@ -91,7 +91,8 @@ test("a split host turn defines each native child as its own actor with a per-tu
   const [child] = context.children;
   assert.equal(child.model, "claude-sonnet-5-5"); assert.equal(child.effort, "medium");
   assert.match(child.prompt, /You are domain actor UI \(ui\)/);
-  assert.match(child.prompt, /ui-child portion/); assert.match(child.prompt, /ui decisions/, "the child's own memory, not the host's");
+  assert.match(child.prompt, /Execution message:\nTask brief \(assigned portion only; bounded by user authorization below\):\nui-child portion\n\nLatest user message \(canonical authorization\):\nBuild orders/);
+  assert.match(child.prompt, /ui decisions/, "the child's own memory, not the host's");
   assert.doesNotMatch(child.prompt, /api decisions/);
   assert.match(context.instructions, /subagent_type exactly its name/);
   assert.match(context.instructions, /"name":"actor_ui_123456"/);
@@ -194,4 +195,19 @@ test("a Codex host passes each child brief verbatim and issues no unusable crede
   assert.match(context.instructions, /threadex-actor-assignment:actor_ui_123456/);
   assert.match(context.instructions, /ui decisions/, "the verbatim brief carries the child's own memory");
   assert.match(context.instructions, /must not call actor tools/);
+});
+
+test("an AGY host never falls back to Codex spawn_agent integration instructions", async () => {
+  const room = splitRoom("gemini-4-neon");
+  room.workItems[1].model = "gemini-4-neon";
+  for (const actor of room.actors) actor.allowedModels = [...actor.allowedModels ?? [], "gemini-4-neon"];
+  room.workItems[0].nativeAgent!.provider = "agy";
+  const context = await actorSplitHostContext({ room, host: room.workItems[1], hostActor: actor("api"), turnId: "t-host", runningSessions: [],
+    contextWindow: async () => null });
+  assert.ok(context);
+  assert.equal(context.provider, "agy");
+  assert.deepEqual(context.children, []);
+  assert.deepEqual(context.capabilities, {});
+  assert.match(context.instructions, /Antigravity does not support Threadex hosted native actor sub-agents/);
+  assert.doesNotMatch(context.instructions, /Start each child with spawn_agent|fork_turns|record_subagent_prompt\./);
 });

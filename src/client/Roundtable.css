@@ -67,7 +67,7 @@
 .composer .composer-shell:has(.composer-roundtable[data-active=true]) { border-color: #a78bfa; background: #f5f3ff; box-shadow: 0 0 0 2px #ddd6fe, 0 8px 24px #7c3aed1a; }
 .composer .composer-shell:has(.composer-roundtable[data-active=true]):focus-within { border-color: #7c3aed; box-shadow: 0 0 0 2px #c4b5fd, 0 8px 24px #7c3aed1a; }
 .composer .composer-shell:has(.composer-roundtable[data-active=true]) .composer-editor { color: #3b0764; }
-.composer .composer-shell:has(.composer-roundtable[data-active=true]) .composer-bar { border-top-color: #c4b5fd; background: #ede9fe; }
+.composer .composer-shell:has(.composer-roundtable[data-active=true]) .composer-toolbar-row { border-top-color: #c4b5fd; background: #ede9fe; }
 .roundtable-widget svg, .roundtable-turn svg { width: 15px; height: 15px; flex-shrink: 0; }
 .roundtable-trigger small { padding: 1px 5px; border-radius: 8px; background: #ede9fe; }
 .roundtable-settings { position: absolute; top: calc(100% + 10px); right: 0; z-index: 55; width: min(420px, calc(100vw - 24px)); max-height: calc(100dvh - 120px); display: flex; flex-direction: column; background: #fff; border: 1px solid #ddd6fe; border-radius: 14px; box-shadow: 0 18px 50px #0f172a26; overflow: hidden; text-align: left; white-space: normal; }
@@ -92,14 +92,15 @@
 .roundtable-stages { display: flex; gap: 14px; padding: 0; margin: 12px 0; list-style: none; color: #94a3b8; font-size: 11px; }
 .roundtable-stages li[data-active=true] { color: #6d28d9; font-weight: 700; }
 .roundtable-answer { padding: 8px 0; border-top: 1px solid #ede9fe; overflow-wrap: anywhere; }
-.roundtable-answer summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; cursor: pointer; }
-.roundtable-answer summary > span:first-child { font-weight: 600; }
-.roundtable-answer small { color: #64748b; }
-.roundtable-answer summary > span:last-child { margin-left: auto; font-size: 11px; }
+.roundtable-answer > summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; cursor: pointer; }
+.roundtable-answer > summary > span:first-child { font-weight: 600; }
+.roundtable-answer > summary > small { color: #64748b; }
+.roundtable-answer > summary > [data-status] { margin-left: auto; font-size: 11px; }
 .roundtable-answer [data-status=done] { color: #15803d; }
 .roundtable-answer [data-status=error], .roundtable-error { color: #b91c1c; }
 /* Keep lines readable in wide panes; the message area itself spans the full width. */
 .roundtable-synthesis { max-width: 780px; padding: 14px; background: #fff; font-size: 13px; }
+.roundtable-synthesis > .review-findings-panel { margin-top: 12px; }
 .roundtable-template { padding: 2px 7px; border-radius: 6px; background: #f5f3ff; color: #6d28d9; font-size: 11px; }
 .roundtable-overview { margin-top: 12px; overflow-wrap: anywhere; color: #0f172a; font-size: 14px; }
 .roundtable-overview > :first-child { margin-top: 0; }
@@ -121,6 +122,9 @@ details[open] > summary .roundtable-chevron { transform: rotate(90deg); }
 .roundtable-summary-title { flex: 1 1 240px; min-width: 0; color: #0f172a; font-size: inherit; font-weight: 600; }
 .roundtable-summary-detail > summary > .roundtable-supporters { justify-content: flex-end; margin-left: auto; }
 .roundtable-summary-detail > .markdown-content { margin: 6px 0 2px 20px; color: #334155; font-size: inherit; }
+/* A title-only item (usually a question) has nothing to expand; keep it aligned with its expandable siblings. */
+.roundtable-summary-static { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 6px; padding-left: 20px; }
+.roundtable-summary-static > .roundtable-supporters { justify-content: flex-end; margin-left: auto; }
 .roundtable-cast { display: inline-flex; margin-left: auto; }
 .roundtable-cast .actor-avatar { width: 24px; height: 24px; border-radius: 7px; border: 2px solid #fff; margin-left: -6px; font-size: 10px; }
 .roundtable-group { margin-top: 12px; padding: 10px 12px; border-left: 3px solid #cbd5e1; border-radius: 8px; background: #f8fafc; }

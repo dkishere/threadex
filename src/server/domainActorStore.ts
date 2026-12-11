@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { ACTOR_MODEL_TIERS, MODEL_OPTIONS, actorAllowedModels, actorAllowedModelTiers, modelEfforts, normalizeModelId, type ActorModelPermissions } from "../modelCatalog";
-import type { ActorMemoryContent, ActorRoom, CreateDomainActor, DomainActor, UpdateDomainActor } from "../domainActors";
+import { ACTOR_MODEL_TIERS, DEFAULT_MODEL, MODEL_OPTIONS, actorAllowedModels, actorAllowedModelTiers, modelEfforts, normalizeModelId, type ActorModelPermissions } from "../modelCatalog";
+import type { ActorMemoryContent, ActorProject, ActorRoom, CreateDomainActor, DomainActor, UpdateDomainActor } from "../domainActors";
 import type { SessionStore } from "./sessionStore";
 import { captureActorConclusions, newActorConclusions } from "../actorConclusions";
 import { actorTypeForRegistry } from "../actorTypes";
@@ -272,6 +272,39 @@ export class DomainActorStore {
       room.actors.push(actor);
       return actor;
     });
+  }
+  async ensureProjectActors(room: ActorRoom, projects: readonly ActorProject[]): Promise<ActorRoom> {
+    const assignedProjects = new Set(room.actors.filter(actor => !actor.parentActorId).flatMap(actor => actor.projectIds ?? []));
+    if (projects.every(project => assignedProjects.has(project.id))) return room;
+
+    const workspaceId = room.workspaceId;
+    const now = new Date().toISOString();
+    // Allocate IDs once so an optimistic transaction retry can reuse them.
+    const defaultActorIds = new Map(projects.map(project => [project.id, `actor_${randomUUID()}`]));
+    await this.change(workspaceId, current => {
+      const assignedProjects = new Set(current.actors.filter(actor => !actor.parentActorId).flatMap(actor => actor.projectIds ?? []));
+      const existingNames = new Set(current.actors.map(actor => actor.name.toLowerCase()));
+      for (const project of projects) {
+        if (assignedProjects.has(project.id)) continue;
+        const projectName = project.name.trim() || project.id;
+        const suffix = " project actor";
+        let name = projectName.slice(0, 80 - suffix.length).trimEnd() + suffix;
+        for (let number = 2; existingNames.has(name.toLowerCase()); number++) {
+          const numberedSuffix = `${suffix} (${number})`;
+          name = projectName.slice(0, 80 - numberedSuffix.length).trimEnd() + numberedSuffix;
+        }
+        const actor = newDomainActor(current, workspaceId, {
+          id: defaultActorIds.get(project.id), name, model: DEFAULT_MODEL,
+          memory: { rolePrompt: "Help the user with work in your assigned project.", roleSummary: "Helps with work in the assigned project.", longTerm: "", rolling: "" }
+        }, now);
+        actor.projectIds = [project.id];
+        validateActor(actor);
+        current.actors.push(actor);
+        assignedProjects.add(project.id);
+        existingNames.add(name.toLowerCase());
+      }
+    });
+    return this.getRoom(workspaceId);
   }
   async delete(workspaceId: string, id: string, runningSessions: Awaited<ReturnType<ActorPersistence["getDomainActorRunningSessions"]>> = []) {
     return this.change(workspaceId, (room, lockedRunningSessions) => {

@@ -1,5 +1,6 @@
 import { DEFAULT_MODEL, MODEL_OPTIONS, normalizeModelId, modelEfforts, normalizeModelEffort } from "./modelCatalog";
 import { parseActorAvatar } from "./actorAvatar";
+import { parseReviewReport, type ReviewReport } from "./reviewReport";
 
 export type RoundtableActor = { id: string; name: string; model: string; effort: string; systemPrompt: string; avatar?: string; presetId?: string };
 export type RoundtableAttempt = {
@@ -20,7 +21,7 @@ export type RoundtableRound = {
   contextAttempts?: RoundtableAttempt[];
   /** Set on a "Next round" without a new user prompt: actors continue the source round's topic. */
   continuation?: { turnId: string; topic: string };
-  hostModel: string; hostEffort: string;
+  hostModel: string; hostEffort: string; hostFastMode?: boolean;
   summary: string; synthesis?: RoundtableConclusion | null; error: string | null; tokenIn: number; tokenOut: number;
 };
 type RoundtableNote = { actors: string[]; text: string };
@@ -28,7 +29,8 @@ type RoundtableNote = { actors: string[]; text: string };
 export type RoundtableSynthesis = { template?: "decision"; taskType?: "decision";
   issues: { topic: string; positions: { view: string; actors: string[]; details?: { actors: string[]; detail: string }[] }[] }[];
   openQuestions?: RoundtableNote[]; scope?: RoundtableNote[] };
-/** An item's title states its conclusion; its text holds the evidence. Legacy items have text only. */
+/** An item's title states its conclusion; its text holds the evidence. Legacy items have text only,
+ * and a titled item (typically an open question) may have no text because the title already says it all. */
 export type RoundtableSummaryItem = { title?: string; text: string; actors: string[] };
 /** Questions and verification scope render apart from findings and are not counted as points. */
 export type RoundtableSummarySectionKind = "questions" | "scope";
@@ -37,7 +39,8 @@ export type RoundtableSummary = {
   overview: string; sections: { title: string; kind?: RoundtableSummarySectionKind; items: RoundtableSummaryItem[] }[];
 };
 const SUMMARY_SECTION_KINDS: readonly unknown[] = ["questions", "scope"] satisfies RoundtableSummarySectionKind[];
-export type RoundtableConclusion = RoundtableSynthesis | RoundtableSummary;
+export type RoundtableReview = { template: "review"; taskType: "code_review"; report: ReviewReport; issues: RoundtableSynthesis["issues"] };
+export type RoundtableConclusion = RoundtableSynthesis | RoundtableSummary | RoundtableReview;
 export const ROUNDTABLE_TASK_LABELS = { decision: "Decision", code_review: "Code review", research: "Research", summary: "Summary" };
 export type RoundtableIssueKind = "consensus" | "disagreement" | "partial";
 
@@ -68,7 +71,8 @@ function parseRoundtableNotes(raw: unknown, known: Set<string>): RoundtableNote[
  * unparsed, and the repaired value still passes the full schema checks.
  */
 function parseHostJson(text: string): unknown {
-  const body = (text.match(/```(?:json)?\s*([\s\S]*?)```/)?.[1] ?? text).trim();
+  const trimmed = text.trim();
+  const body = (trimmed.match(/^```(?:json)?\s*([\s\S]*)```$/)?.[1] ?? trimmed.match(/```(?:json)?\s*([\s\S]*?)```/)?.[1] ?? trimmed).trim();
   try { return JSON.parse(body); } catch { /* try a closer repair */ }
   const stack: string[] = [];
   let repaired = "", inString = false, escaped = false;
@@ -90,12 +94,21 @@ function parseHostJson(text: string): unknown {
   try { return JSON.parse(repaired); } catch { return undefined; }
 }
 
-export function parseRoundtableSynthesis(text: string, actorNames: string[]): RoundtableSynthesis | null {
-  const raw = parseHostJson(text);
-  if (raw === undefined) return null;
-  const known = new Set(actorNames);
-  if (!known.size || known.size !== actorNames.length) return null;
-  const issuesRaw = (raw as { issues?: unknown } | null)?.issues;
+/** Display a recognisable review even when its surrounding host conclusion is invalid. */
+export function roundtableReviewDisplay(text: string): { report: ReviewReport | null } | null {
+  const value = parseHostJson(text);
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    const wrapped = record.template === "review" || record.taskType === "code_review" && "report" in record;
+    const report = parseReviewReport(wrapped ? record.report : record);
+    if (report) return { report };
+    if (wrapped || record.schemaVersion === "threadex-review.v1") return { report: null };
+  }
+  if (/"template"\s*:\s*"review"|"schemaVersion"\s*:\s*"threadex-review\.v1"/.test(text)) return { report: null };
+  return null;
+}
+
+function parseRoundtableIssues(issuesRaw: unknown, known: Set<string>, template: "decision" | "review"): RoundtableSynthesis["issues"] | null {
   if (!Array.isArray(issuesRaw)) return null;
   const issues: RoundtableSynthesis["issues"] = [];
   for (const issue of issuesRaw) {
@@ -109,6 +122,7 @@ export function parseRoundtableSynthesis(text: string, actorNames: string[]): Ro
       if (typeof view !== "string" || !view.trim() || !Array.isArray(actors) || !actors.length
         || actors.some(name => typeof name !== "string" || !known.has(name) || placed.has(name))) return null;
       const unique = [...new Set<string>(actors)];
+      if (template === "review" && unique.length !== actors.length) return null;
       const details: { actors: string[]; detail: string }[] = [];
       const detailed = new Set<string>();
       if (position.details !== undefined) {
@@ -117,6 +131,7 @@ export function parseRoundtableSynthesis(text: string, actorNames: string[]): Ro
           if (typeof item?.detail !== "string" || !item.detail.trim() || !Array.isArray(item.actors) || !item.actors.length
             || item.actors.some((name: unknown) => typeof name !== "string" || !unique.includes(name) || detailed.has(name))) return null;
           const names = [...new Set<string>(item.actors)];
+          if (template === "review" && names.length !== item.actors.length) return null;
           names.forEach(name => detailed.add(name));
           const sameDetail = details.find(entry => entry.detail === item.detail.trim());
           if (sameDetail) sameDetail.actors.push(...names);
@@ -130,13 +145,24 @@ export function parseRoundtableSynthesis(text: string, actorNames: string[]): Ro
         if (details.length) sameView.details = [...(sameView.details ?? []), ...details];
       } else positions.push({ view: view.trim(), actors: unique, ...(details.length ? { details } : {}) });
     }
-    issues.push({ topic: issue.topic.trim(), positions });
+    issues.push({ topic: template === "review" ? issue.topic : issue.topic.trim(), positions });
   }
-  const notesRaw = raw as { scope?: unknown; openQuestions?: unknown };
-  const scope = parseRoundtableNotes(notesRaw.scope, known);
-  const openQuestions = parseRoundtableNotes(notesRaw.openQuestions, known);
-  if (!scope || !openQuestions || !issues.length && !scope.length && !openQuestions.length) return null;
+  return issues;
+}
+
+function parseRoundtableDecision(raw: unknown, known: Set<string>): RoundtableSynthesis | null {
+  const decision = raw as { issues?: unknown; scope?: unknown; openQuestions?: unknown } | null;
+  const issues = parseRoundtableIssues(decision?.issues, known, "decision");
+  const scope = parseRoundtableNotes(decision?.scope, known);
+  const openQuestions = parseRoundtableNotes(decision?.openQuestions, known);
+  if (!issues || !scope || !openQuestions || !issues.length && !scope.length && !openQuestions.length) return null;
   return { issues, ...(openQuestions.length ? { openQuestions } : {}), ...(scope.length ? { scope } : {}) };
+}
+
+export function parseRoundtableSynthesis(text: string, actorNames: string[]): RoundtableSynthesis | null {
+  const known = new Set(actorNames);
+  if (!known.size || known.size !== actorNames.length) return null;
+  return parseRoundtableDecision(parseHostJson(text), known);
 }
 
 /** The host classifies the task before choosing a template. Legacy issues-only output is a decision. */
@@ -144,28 +170,42 @@ export function parseRoundtableConclusion(text: string, actorNames: string[]): R
   // Validated field by field below.
   const raw = parseHostJson(text) as any;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const known = new Set(actorNames);
+  if (!known.size || known.size !== actorNames.length) return null;
+  if (raw.template === "review") {
+    const report = parseReviewReport(raw.report);
+    if (raw.taskType !== "code_review" || !report
+      || raw.overview !== undefined || raw.sections !== undefined || raw.scope !== undefined || raw.openQuestions !== undefined) return null;
+    const issues = parseRoundtableIssues(raw.issues, known, "review");
+    if (!issues || issues.length !== report.findings.length) return null;
+    const findingIds = new Set(report.findings.map(finding => finding.id));
+    for (const issue of issues) if (!findingIds.delete(issue.topic)) return null;
+    return { template: "review", taskType: "code_review", report, issues };
+  }
+  if (raw.report !== undefined) return null;
   if (raw.template === undefined || raw.template === "decision") {
     if (raw.template === "decision" ? raw.taskType !== "decision" : raw.taskType !== undefined) return null;
     if (raw.sections !== undefined || raw.overview !== undefined) return null;
-    const decision = parseRoundtableSynthesis(text, actorNames);
+    const decision = parseRoundtableDecision(raw, known);
     return decision && (raw.template === "decision" ? { ...decision, taskType: "decision", template: "decision" } : decision);
   }
   if (raw.template !== "summary" || !["code_review", "research", "summary"].includes(raw.taskType)
     || typeof raw.overview !== "string" || !raw.overview.trim() || !Array.isArray(raw.sections)
     || raw.issues !== undefined || raw.scope !== undefined || raw.openQuestions !== undefined) return null;
-  const known = new Set(actorNames);
-  if (!known.size || known.size !== actorNames.length) return null;
   const sections: RoundtableSummary["sections"] = [];
   for (const section of raw.sections) {
     if (typeof section?.title !== "string" || !section.title.trim() || !Array.isArray(section.items) || !section.items.length) return null;
     const items: RoundtableSummaryItem[] = [];
     for (const item of section.items) {
-      if (typeof item?.text !== "string" || !item.text.trim() || !Array.isArray(item.actors) || !item.actors.length
-        || item.actors.some((name: unknown) => typeof name !== "string" || !known.has(name))) return null;
       // Titles and kinds only shape the display, so an unusable value falls
       // back to the legacy layout instead of discarding the whole conclusion.
-      const title = typeof item.title === "string" && item.title.trim() ? item.title.trim() : undefined;
-      items.push({ ...(title ? { title } : {}), text: item.text.trim(), actors: [...new Set<string>(item.actors)] });
+      const title = typeof item?.title === "string" && item.title.trim() ? item.title.trim() : undefined;
+      // Hosts state a question in its title and leave the text empty; that is a complete item.
+      // An untitled item still needs text, or nothing would be left to show.
+      const text = typeof item?.text === "string" ? item.text.trim() : title && item?.text == null ? "" : null;
+      if (text === null || !text && !title || !Array.isArray(item.actors) || !item.actors.length
+        || item.actors.some((name: unknown) => typeof name !== "string" || !known.has(name))) return null;
+      items.push({ ...(title ? { title } : {}), text, actors: [...new Set<string>(item.actors)] });
     }
     const kind = SUMMARY_SECTION_KINDS.includes(section.kind) ? section.kind as RoundtableSummarySectionKind : undefined;
     sections.push({ title: section.title.trim(), ...(kind ? { kind } : {}), items });
@@ -173,25 +213,57 @@ export function parseRoundtableConclusion(text: string, actorNames: string[]): R
   return { template: "summary", taskType: raw.taskType, overview: raw.overview.trim(), sections };
 }
 
+/** A compact group-chat card needs the verdict before the finding details. */
+export function roundtableConclusionPreview(round: RoundtableRound) {
+  const completed = round.answers.filter(answer => answer.status === "done");
+  const synthesis = round.synthesis;
+  const display = !synthesis ? roundtableReviewDisplay(round.summary) : null;
+  const report = synthesis?.template === "review" ? synthesis.report : display?.report;
+  if (report) {
+    const verdict = report.verdict.replaceAll("-", " ");
+    const count = report.findings.length;
+    return [`Code review · ${verdict} · ${count} finding${count === 1 ? "" : "s"}`, ...report.findings.map(finding => finding.title)].join("\n");
+  }
+  return synthesis ? roundtableSynthesisMarkdown(synthesis, completed.length) : display ? "Code review report could not be displayed." : round.summary;
+}
+
 /** Readable form kept in the host turn for history, search, copy and the next round's context. */
 export function roundtableSynthesisMarkdown(synthesis: RoundtableConclusion, actorCount: number) {
   if (synthesis.template === "summary") return [synthesis.overview, ...synthesis.sections.map(section =>
-    `**${section.title}**\n\n${section.items.map(item => `- ${(item.title ? `**${item.title}**\n${item.text}` : item.text).replace(/\n/g, "\n  ")} — ${item.actors.join(", ")}`).join("\n")}`
+    `**${section.title}**\n\n${section.items.map(item => `- ${(item.title ? `**${item.title}**${item.text ? `\n${item.text}` : ""}` : item.text).replace(/\n/g, "\n  ")} — ${item.actors.join(", ")}`).join("\n")}`
   )].join("\n\n");
+  const findingTitles = synthesis.template === "review" ? new Map(synthesis.report.findings.map(finding => [finding.id, finding.title])) : null;
   const sections: [RoundtableIssueKind, string][] = [["consensus", "Consensus"], ["disagreement", "Disagreements"], ["partial", "Other points"]];
   const groups = sections.flatMap(([kind, title]) => {
     const issues = synthesis.issues.filter(issue => roundtableIssueKind(issue, actorCount) === kind);
     if (!issues.length) return [];
-    const lines = issues.map(issue => [`- **${issue.topic}**`, ...issue.positions.flatMap(position => [
-      `  - ${position.view} — ${position.actors.join(", ")}`,
-      ...(position.details ?? []).map(item => `    - ${item.actors.join(", ")}: ${item.detail}`)
-    ])].join("\n"));
+    const lines = issues.map(issue => {
+      const findingTitle = findingTitles?.get(issue.topic);
+      const title = findingTitle ? `${issue.topic} · ${findingTitle}` : issue.topic;
+      return [`- **${title}**`, ...issue.positions.flatMap(position => [
+        `  - ${position.view.replace(/\n/g, "\n    ")} — ${position.actors.join(", ")}`,
+        ...(position.details ?? []).map(item => `    - ${item.actors.join(", ")}: ${item.detail.replace(/\n/g, "\n      ")}`)
+      ])].join("\n");
+    });
     return [`**${title}**\n\n${lines.join("\n")}`];
   });
+  if (synthesis.template === "review") return [`\`\`\`json\n${JSON.stringify(synthesis.report, null, 2)}\n\`\`\``, ...groups].join("\n\n");
   for (const [title, notes] of [["Open questions", synthesis.openQuestions], ["Verification scope", synthesis.scope]] as const) {
     if (notes?.length) groups.push(`**${title}**\n\n${notes.map(note => `- ${note.actors.join(", ")}: ${note.text.replace(/\n/g, "\n  ")}`).join("\n")}`);
   }
   return groups.join("\n\n");
+}
+/**
+ * A round settled while the host's JSON was rejected keeps `synthesis: null` and the raw reply as its
+ * `summary`. Re-reading that reply with the current parser lets such a round show its structured
+ * conclusion. Display-only: the stored round is never rewritten, and a reply that still does not parse
+ * (or any round that is not finished) comes back unchanged.
+ */
+export function withRoundtableConclusion(round: RoundtableRound): RoundtableRound {
+  if (round.status !== "done" || round.synthesis || !round.summary.trim()) return round;
+  const names = round.answers.filter(answer => answer.status === "done").map(answer => answer.actor.name);
+  const synthesis = parseRoundtableConclusion(round.summary, names);
+  return synthesis ? { ...round, synthesis, summary: roundtableSynthesisMarkdown(synthesis, names.length) } : round;
 }
 export const ROUNDTABLE_NEXT_ROUND_PROMPT = "Next round: actors, continue the discussion.";
 /** The discussion topic, carried through chained next rounds. */

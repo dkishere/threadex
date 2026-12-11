@@ -1,6 +1,123 @@
 import { expect, test } from "./support/authenticated-test";
-import { selectSession } from "./support/mock-runner";
+import { resolve } from "node:path";
+import { SessionStore } from "../src/server/sessionStore";
+import { apiBaseUrl, e2eDataDir, selectSession } from "./support/mock-runner";
 import { scenarioSessions } from "./support/scenarios";
+
+test("a saved FreeHand turn receives a terminal error on retry while the preview is disabled", async ({ request }) => {
+  const store = new SessionStore(resolve(e2eDataDir, "session-manager.duckdb"));
+  const sessionId = `tx_${crypto.randomUUID()}`;
+  const turnId = crypto.randomUUID();
+  try {
+    await store.ready();
+    await store.upsertSession({ id: sessionId, cwd: e2eDataDir, workspaceId: "default" });
+    await store.recordSessionTurn({
+      id: turnId, sessionId, userInput: "Saved preview request", agentResponse: "", tokenIn: 0, tokenOut: 0,
+      status: "todo", pendingReason: "queued", requestMetadata: { chatgptHarness: "freehand", model: "gpt-6-sol" }
+    });
+    const retry = await request.post(`${apiBaseUrl}/api/chat`, {
+      headers: { "X-Threadex-Automatic-Pending": "1" }, data: { retryPending: true, sessionId, turnId }
+    });
+    expect(await retry.text()).toContain("FreeHand preview is disabled");
+    expect(await store.getSessionTurn(turnId)).toMatchObject({
+      status: "done", runnerPid: null, runnerExitCode: 1, agentResponse: expect.stringContaining("FreeHand preview is disabled")
+    });
+  } finally {
+    await store.close();
+  }
+});
+
+test("a failed send shows one saved prompt while runner reconnection is pending", async ({ page }) => {
+  const session = scenarioSessions.result;
+  const otherSession = scenarioSessions.replay;
+  const failedPrompt = "Recover this isolated test prompt";
+  const cancelledPrompt = "Discard this isolated test prompt";
+  const panel = page.getByRole("region", { name: "Unconfirmed prompts" });
+  const cards = panel.getByRole("listitem");
+  const retry = panel.getByRole("button", { name: "Retry saved prompt" });
+  const cancel = panel.getByRole("button", { name: "Cancel", exact: true });
+  const editor = page.locator('.composer-inline-editor[aria-label="Message"]:visible');
+  const sessionRow = (id: string) => page.locator(`.session-row[data-session-id="${id}"]`);
+  const snapshotResponse = (title: string) => page.getByText(`Snapshot response for ${title}`, { exact: true });
+
+  let releaseReconnect!: () => void;
+  const reconnectGate = new Promise<void>(resolve => { releaseReconnect = resolve; });
+  await page.route("**/api/runner/stream", async route => {
+    await reconnectGate;
+    // Recovery finished without a runner-start or result acknowledgement.
+    await route.fulfill({ contentType: "text/event-stream", body: 'event: done\ndata: {"ok":true}\n\n' });
+  });
+
+  const submittedTurnIds: string[] = [];
+  let rejectChat = true;
+  await page.route("**/api/chat", async route => {
+    const { sessionId, turnId } = route.request().postDataJSON();
+    submittedTurnIds.push(turnId);
+    if (rejectChat) {
+      await route.abort("connectionfailed");
+      return;
+    }
+    await route.fulfill({ contentType: "text/event-stream", body:
+      `event: result\ndata: ${JSON.stringify({ sessionId, turnId, reply: "Test prompt acknowledged" })}\n\n` +
+      'event: done\ndata: {"ok":true}\n\n'
+    });
+  });
+
+  await page.goto(`/?workspaceId=default&sessionId=${session.id}`);
+  await expect(snapshotResponse(session.title)).toBeVisible();
+  const send = async (message: string) => {
+    await editor.fill(message);
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+  };
+  try {
+    const reconnectRequest = page.waitForRequest("**/api/runner/stream");
+    await send(failedPrompt);
+    await reconnectRequest;
+    await expect(cards).toHaveCount(1);
+    await expect(cards).toContainText(failedPrompt);
+    await expect(panel.getByRole("alert")).toHaveText("Failed to fetch");
+    await expect(retry).toBeDisabled();
+    await expect(cancel).toBeDisabled();
+    expect(submittedTurnIds).toHaveLength(1);
+  } finally {
+    releaseReconnect();
+  }
+  await expect(retry).toBeEnabled();
+  await expect(cancel).toBeEnabled();
+
+  await page.reload();
+  await expect(cards).toHaveCount(1);
+  await expect(panel.getByRole("alert")).toHaveText("Failed to fetch");
+
+  await sessionRow(otherSession.id).dispatchEvent("click");
+  await expect(snapshotResponse(otherSession.title)).toBeVisible();
+  await expect(panel).toHaveCount(0);
+  await sessionRow(session.id).dispatchEvent("click");
+  await expect(snapshotResponse(session.title)).toBeVisible();
+  await expect(cards).toHaveCount(1);
+
+  rejectChat = false;
+  await retry.click();
+  await expect(panel).toHaveCount(0);
+  await expect.poll(() => submittedTurnIds.length).toBe(2);
+  expect(submittedTurnIds[1]).toBe(submittedTurnIds[0]);
+
+  await send("Deliver this isolated test prompt normally");
+  await expect.poll(() => submittedTurnIds.length).toBe(3);
+  await expect(editor).toHaveAttribute("aria-disabled", "false");
+  await expect(panel).toHaveCount(0);
+
+  rejectChat = true;
+  await send(cancelledPrompt);
+  await expect(cards).toHaveCount(1);
+  await expect(cards).toContainText(cancelledPrompt);
+  await cancel.click();
+  await expect(panel).toHaveCount(0);
+  expect(submittedTurnIds).toHaveLength(4);
+  await page.reload();
+  await expect(snapshotResponse(session.title)).toBeVisible();
+  await expect(panel).toHaveCount(0);
+});
 
 test("saved input loads without a panel and submission disables input until acknowledgement", async ({ page, request }) => {
   const session = scenarioSessions.bootstrap;
@@ -34,6 +151,7 @@ test("saved input loads without a panel and submission disables input until ackn
   const sending = page.getByRole("button", { name: "Sending", exact: true });
   await expect(sending).toBeDisabled();
   await expect(sending.locator(".spin")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Unconfirmed prompts" })).toHaveCount(0);
   await expect(page.locator(".pending-submissions")).toHaveCount(0);
   expect(await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith("threadex.pending-submission.v1:")).length)).toBe(2);
   release();

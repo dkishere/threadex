@@ -78,6 +78,7 @@ async function call(base: string, path: string, init: { method?: string; body?: 
 test("add, log in, select and report on a Claude account", async () => {
   const store = memoryStore();
   let loggedIn = false;
+  let usagePercent = 12;
   const logins = new Map<string, ClaudeLogin>();
   const available: string[] = [];
   const router = createClaudeAccountRouter({
@@ -86,7 +87,7 @@ test("add, log in, select and report on a Claude account", async () => {
     onAccountAvailable: (account) => available.push(account.id),
     ops: {
       readStatus: async (): Promise<ClaudeAuthStatus> => ({ loggedIn, authMethod: loggedIn ? "claude.ai" : "none", email: loggedIn ? "dk@example.com" : null, organization: null, subscriptionType: loggedIn ? "max" : null, error: null }),
-      fetchUsage: async () => ({ quota: { fiveHour: { usedPercent: 12, resetsAt: 1 }, source: "usage" as const }, email: null, subscriptionType: null, organization: null }),
+      fetchUsage: async () => ({ quota: { fiveHour: { usedPercent: usagePercent, resetsAt: 1 }, source: "usage" as const }, email: null, subscriptionType: null, organization: null }),
       startLogin: (accountId, configDir) => {
         const login = { id: `login-${accountId}`, accountId, configDir, output: "Open https://claude.ai/oauth/x", loginUrl: "https://claude.ai/oauth/x", exited: false, exitCode: null, startedAt: Date.now() } as unknown as ClaudeLogin;
         logins.set(login.id, login);
@@ -130,6 +131,11 @@ test("add, log in, select and report on a Claude account", async () => {
     assert.equal(done.body.account.loggedIn, true);
     assert.deepEqual(done.body.account.quotaSnapshot.fiveHour, { usedPercent: 12, resetsAt: 1 });
     assert.ok(available.includes(id));
+
+    usagePercent = 58;
+    assert.equal((await call(base, `/api/claude-accounts/${id}/usage`, { method: "POST" })).status, 200);
+    const refreshed = await call(base, "/api/claude-accounts");
+    assert.equal(refreshed.body.accounts[0].quotaSnapshot.fiveHour.usedPercent, 58);
 
     const second = await call(base, "/api/claude-accounts", { body: { name: "Work" } });
     const secondId = second.body.account.id as string;

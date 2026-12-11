@@ -389,8 +389,10 @@ export function handleStreamEvent(ctx, event, target) {
                 patchAssistantTurn(target, event.data.turnId, false, "done");
             }
             if (wasVisible || isTargetVisible(target)) {
-                threadIdRef.current = event.data.threadId ?? null;
-                setThreadId(threadIdRef.current);
+                if (event.data.chatgptHarness !== "freehand") {
+                    threadIdRef.current = event.data.threadId ?? null;
+                    setThreadId(threadIdRef.current);
+                }
                 setStatus(`Done in ${(event.data.elapsedMs / 1000).toFixed(1)}s`);
                 activeTurnIdRef.current = null;
                 setActiveTurnId(null);
@@ -410,18 +412,20 @@ export function handleStreamEvent(ctx, event, target) {
                 finishStreamTarget(target);
                 return;
             }
-            patchAssistantMessage(target, `Codex error: ${event.data.message}`, false);
+            const freehand = event.data.chatgptHarness === "freehand";
+            patchAssistantMessage(target, `${freehand ? "FreeHand" : "Codex"} error: ${event.data.message}`, false);
             finishStreamTarget(target);
-            if (event.data.needsLogin || isAccountLoginRequiredMessage(event.data.message)) {
+            const needsLogin = !freehand && (event.data.needsLogin || isAccountLoginRequiredMessage(event.data.message));
+            if (needsLogin) {
                 openAccountLoginDialog(event.data.account ?? activeAccount);
                 void loadAccounts();
             }
-            if (isNoRolloutFoundMessage(event.data.message)) {
+            if (!freehand && isNoRolloutFoundMessage(event.data.message)) {
                 setThreadId(null);
                 setResumeThreadId("");
             }
             if (isTargetVisible(target)) {
-                setStatus(event.data.needsLogin || isAccountLoginRequiredMessage(event.data.message) ? "Account needs login" : "Error");
+                setStatus(needsLogin ? "Account needs login" : "Error");
             }
             return;
         }
@@ -532,7 +536,11 @@ export function applyStreamItem(ctx, target, item) {
         if (item.itemType === "agent_message" && item.comment) {
             target.textByItemId[itemKey] = item.text ?? item.comment.detail;
             (target.commentaryItemKeys ??= new Set()).add(itemKey);
-            upsertLiveItem(target, item);
+            // Streamed events carry no stored time, so remember when the
+            // commentary first arrived and show that once it is expanded.
+            const receivedAtById = (target.liveItemReceivedAtById ??= {});
+            receivedAtById[itemKey] ??= new Date().toISOString();
+            upsertLiveItem(target, item.sortCreated ? item : { ...item, receivedAt: receivedAtById[itemKey] });
             return;
         }
         if (item.itemType === "agent_message") {

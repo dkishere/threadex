@@ -3,7 +3,7 @@ import test from "node:test";
 import {
   ACTOR_BLOCKER_CONTEXT_LIMIT, ACTOR_BLOCKER_TEXT_CHARS, actorBlockerContext, actorBlockerContextDigest, actorBlockerContextEmpty, actorBlockerNeedsAssessment, actorBlockerNote,
   actorBlockerOverview, actorBlockerPendingDecision, approveActorBlockerProposal,
-  closeActorBlocker, declareActorBlockerUnresolvable, escalateOverdueActorBlockers, openActorBlocker, proposeActorBlockerSolution,
+  closeActorBlocker, declareActorBlockerUnresolvable, dismissActorBlockerAsNotBlocker, escalateOverdueActorBlockers, openActorBlocker, proposeActorBlockerSolution,
   recordActorBlockerAttempt, rejectActorBlockerProposal, requestActorBlockerUserDecision, resolveActorBlockersWhere, transitionActorBlocker
 } from "../actorBlockers";
 import type { ActorBlockerRoom, OpenActorBlockerInput } from "../actorBlockers";
@@ -165,6 +165,32 @@ test("rejection: rejecting an escalated blocker's proposal also ends it, and leg
   legacy.escalation!.reason = "proposal_rejected";
   assert.equal(actorBlockerNeedsAssessment(legacy), false);
   assert.deepEqual(actorBlockerContext(room, "anyone").escalatedBlockers, []);
+});
+
+test("dismissing as not a real blocker closes an escalation with the reason, announces it and withdraws it from every actor", () => {
+  const room = makeRoom();
+  const blocker = escalated(room, "Whether to fix the gate is for the user to decide");
+  assert.equal(actorBlockerContext(room, "anyone").escalatedBlockers.length, 1);
+  assert.throws(() => dismissActorBlockerAsNotBlocker(room, blocker, "owner1", T2, "  "), /dismiss reason is required/);
+  assert.equal(blocker.status, "escalated", "a missing reason changes nothing");
+  dismissActorBlockerAsNotBlocker(room, blocker, "owner1", T2, "A pending item the summariser recorded as a blocker");
+  assert.equal(blocker.status, "dismissed"); assert.equal(blocker.closedAt, T2);
+  assert.deepEqual(blocker.history.at(-1), { status: "dismissed", at: T2, by: "owner1", note: "Dismissed as not a real blocker: A pending item the summariser recorded as a blocker" });
+  assert.deepEqual(room.blockerNotices!.map(entry => entry.kind), ["escalated", "dismissed"]);
+  assert.match(room.blockerNotices!.at(-1)!.text, /A pending item the summariser recorded as a blocker/);
+  assert.deepEqual(actorBlockerContext(room, "anyone").escalatedBlockers, []);
+  assert.throws(() => dismissActorBlockerAsNotBlocker(room, blocker, "owner1", T3, "again"), /already closed/);
+});
+
+test("dismissing as not a real blocker also works before escalation, but never for a wait that clears itself", () => {
+  const room = makeRoom();
+  const { blocker } = open(room, { description: "Pending follow-up" });
+  dismissActorBlockerAsNotBlocker(room, blocker, "owner1", T1, "Nothing blocks the task");
+  assert.equal(blocker.status, "dismissed");
+  assert.deepEqual(room.blockerNotices, [], "only an escalation is announced to the group chat");
+  const wait = open(room, { kind: "approval", source: "approval", description: "Waiting for approval", cause: "approval-1" }).blocker;
+  assert.throws(() => dismissActorBlockerAsNotBlocker(room, wait, "owner1", T1, "reason"), /clears itself/);
+  assert.equal(wait.status, "open");
 });
 
 test("escalation: declaring unresolvable escalates and needs a reason", () => {

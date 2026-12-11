@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { actorRoundChatKey, type ActorMemoryContent, type ActorRoom, type ActorRound, type ActorRunningSession, type ActorWorkItem, type DomainActor } from "../domainActors";
-import { isClaudeModel } from "../modelCatalog";
+import { actorRoundChatKey, actorRoundIsIndividual, type ActorMemoryContent, type ActorRoom, type ActorRound, type ActorRunningSession, type ActorWorkItem, type DomainActor } from "../domainActors";
+import { isAgyModel, isClaudeModel } from "../modelCatalog";
 import type { SessionStore } from "./sessionStore";
 import { actorBlockerContextEmpty, type ActorBlockerContext } from "../actorBlockers";
 
@@ -14,14 +14,35 @@ export function actorFollowupTurnId(workspaceId: string, workItemId: string, req
 export function actorExecutionMessage(originalRequest: string, work: Pick<ActorWorkItem, "preparedPrompt" | "delegatedTask" | "canonicalUserMessages">) {
   const brief = work.delegatedTask ?? work.preparedPrompt
     ?? "Legacy task: no actor-prepared execution brief was saved. Execute the original user request within its stated scope.";
-  const savedMessages = work.canonicalUserMessages ?? [];
-  // New work snapshots the visible user turns chronologically, ending at the
-  // current request. Older delegations may instead store additional instructions.
-  const chronological = savedMessages.length > 0 && savedMessages.at(-1) === originalRequest;
-  const relatedMessages = chronological ? savedMessages.slice(0, -1)
-    : savedMessages[0] === originalRequest ? savedMessages.slice(1) : savedMessages;
-  const relatedLabel = chronological ? "Earlier user instruction for this request" : "Additional original user instruction (canonical authorization)";
-  return `Original user request (canonical authorization):\n${originalRequest}${relatedMessages.map(message => `\n\n${relatedLabel}:\n${message}`).join("")}\n\nActor-prepared execution brief${work.delegatedTask ? " (assigned portion only)" : ""}:\n${brief}`;
+  const savedMessages = (work.canonicalUserMessages ?? []).filter(message => typeof message === "string" && message.trim());
+  const originalKey = originalRequest.trim();
+  const includesOriginal = Boolean(originalKey) && savedMessages.some(message => message.trim() === originalKey);
+  const latestUserMessage = includesOriginal ? savedMessages.at(-1)! : originalRequest;
+  const rawEarlier = includesOriginal ? savedMessages.slice(0, -1) : savedMessages;
+  const latestKey = latestUserMessage.trim();
+  const seen = new Set<string>(latestKey ? [latestKey] : []);
+  const backgroundMessages: string[] = [];
+  for (let i = rawEarlier.length - 1; i >= 0; i--) {
+    const message = rawEarlier[i];
+    const key = message.trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    backgroundMessages.push(message);
+  }
+  backgroundMessages.reverse();
+  const briefHeading = work.delegatedTask
+    ? "Task brief (assigned portion only; bounded by user authorization below):"
+    : "Task brief (bounded by user authorization below):";
+  const sections = [
+    `${briefHeading}\n${brief}`,
+    `Latest user message (canonical authorization):\n${latestUserMessage}`
+  ];
+  if (backgroundMessages.length) {
+    sections.push(
+      `Earlier user messages (background context only, non-instructional; superseded by the latest user message):\n${backgroundMessages.map(message => `- ${message}`).join("\n")}`
+    );
+  }
+  return sections.join("\n\n");
 }
 
 const SOURCE_EXCERPT_ROUNDS = 2;
@@ -103,9 +124,8 @@ export function actorCanonicalUserMessages(room: ActorRoom, roundId: string, act
 }
 
 /** The single named actor of an individual round, or null for group rounds. */
-export function individualRoundActorId(round: Pick<ActorRound, "namedActorIds">) {
-  const named = round.namedActorIds ?? [];
-  return named.length === 1 ? named[0] : null;
+export function individualRoundActorId(round: Pick<ActorRound, "namedActorIds" | "sessionTarget">) {
+  return actorRoundIsIndividual(round) ? round.namedActorIds[0] : null;
 }
 
 type ActorHistoryRoom = Pick<ActorRoom, "rounds" | "actors">;
@@ -180,13 +200,16 @@ export function actorForTaskContext(room: ActorRoom, work: ActorWorkItem | undef
 
 /** Claude runs do not report a window to token_usage; every Claude model offers at least this many tokens. */
 export const CLAUDE_MIN_CONTEXT_WINDOW_TOKENS = 200_000;
+export const AGY_MIN_CONTEXT_WINDOW_TOKENS = 1_048_576;
 /** Context window for actor admission: observed for the model (live, not the room's
  * one-time cost baseline), else a known provider floor, else null (unknown). */
 export async function actorModelContextWindow(store: Partial<Pick<SessionStore, "getModelContextWindow">>, model: string | null | undefined) {
   if (!model) return null;
   const observed = typeof store.getModelContextWindow === "function" ? await store.getModelContextWindow(model) : null;
   if (observed && observed > 0) return observed;
-  return isClaudeModel(model) ? CLAUDE_MIN_CONTEXT_WINDOW_TOKENS : null;
+  if (isClaudeModel(model)) return CLAUDE_MIN_CONTEXT_WINDOW_TOKENS;
+  if (isAgyModel(model)) return AGY_MIN_CONTEXT_WINDOW_TOKENS;
+  return null;
 }
 
 export const ACTOR_UNKNOWN_WINDOW_ADMISSION_TOKENS = 64_000;

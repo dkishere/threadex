@@ -1,36 +1,116 @@
-import { shouldCompactPastedText } from "./attachments";
-import { browserBridgeContextAttachmentName, parseBrowserBridgeContext } from "./browserBridgeContext";
+import type { ClipboardEvent } from "react";
+import { nextPastedTextFileName, shouldCompactPastedText } from "./attachments";
+import { browserBridgeContextAttachmentName, parseBrowserBridgeContext, type BrowserBridgeContext } from "./browserBridgeContext";
 import { parseTurnIssueContext, turnIssueContextAttachmentName } from "./turnIssueCopy";
 
-type PasteData = Pick<DataTransfer, "files" | "items" | "getData">;
+type TurnIssueContext = NonNullable<ReturnType<typeof parseTurnIssueContext>>;
+
+export type PasteData = Pick<DataTransfer, "files" | "items" | "getData">;
+
+export type ClassifiedComposerPaste =
+  | { kind: "files"; files: File[] }
+  | { kind: "browser-bridge-context"; context: BrowserBridgeContext }
+  | { kind: "turn-issue-context"; context: TurnIssueContext }
+  | { kind: "pasted-text"; text: string };
+
+type ClassifyComposerPasteOptions = {
+  imagesOnly?: boolean;
+  parseBrowserBridgeContext?: (value: string) => BrowserBridgeContext | null;
+  parseTurnIssueContext?: (value: string) => TurnIssueContext | null;
+  shouldCompactPastedText?: (value: string) => boolean;
+};
+
+export function createBrowserBridgeContextFile(context: BrowserBridgeContext): File {
+  return new File(
+    [JSON.stringify(context, null, 2)],
+    browserBridgeContextAttachmentName(context),
+    { type: "application/json" }
+  );
+}
+
+export function createTurnIssueContextFile(context: TurnIssueContext): File {
+  return new File(
+    [JSON.stringify(context, null, 2)],
+    turnIssueContextAttachmentName(context),
+    { type: "application/json" }
+  );
+}
 
 /**
- * Shared paste rules for every attachment-capable composer: pasted images/files,
- * Browser Bridge context, Threadex issue context, and long text all become
- * attachments. Returns null when the paste should fall through to normal text.
+ * Shared paste classification for every attachment-capable composer: pasted
+ * images/files, Browser Bridge context, Threadex issue context, and long text.
+ * Returns null when the paste should fall through to normal editor text.
  */
-export function attachmentFilesFromPaste(data: PasteData, existingNames: readonly string[] = []): File[] | null {
+export function classifyComposerPaste(
+  data: PasteData,
+  options: ClassifyComposerPasteOptions = {}
+): ClassifiedComposerPaste | null {
   const clipboardFiles = Array.from(data.files);
   const itemFiles = clipboardFiles.length === 0
-    ? Array.from(data.items ?? []).filter(item => item.kind === "file").map(item => item.getAsFile()).filter((file): file is File => file !== null)
+    ? Array.from(data.items ?? [])
+      .filter((item) => item.kind === "file")
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file !== null)
     : [];
-  const files = [...clipboardFiles, ...itemFiles];
-  if (files.length) return files;
+  const allFiles = [...clipboardFiles, ...itemFiles];
+  const files = options.imagesOnly ? allFiles.filter((file) => file.type.startsWith("image/")) : allFiles;
+  if (files.length > 0) {
+    return { kind: "files", files };
+  }
 
   const text = data.getData("text/plain");
-  const browserContext = parseBrowserBridgeContext(text);
+  const parseBrowserContext = options.parseBrowserBridgeContext ?? parseBrowserBridgeContext;
+  const browserContext = parseBrowserContext(text);
   if (browserContext) {
-    return [new File([JSON.stringify(browserContext, null, 2)], browserBridgeContextAttachmentName(browserContext), { type: "application/json" })];
+    return { kind: "browser-bridge-context", context: browserContext };
   }
-  const issueContext = parseTurnIssueContext(text);
+
+  const parseIssueContext = options.parseTurnIssueContext ?? parseTurnIssueContext;
+  const issueContext = parseIssueContext(text);
   if (issueContext) {
-    return [new File([JSON.stringify(issueContext, null, 2)], turnIssueContextAttachmentName(issueContext), { type: "application/json" })];
+    return { kind: "turn-issue-context", context: issueContext };
   }
-  if (shouldCompactPastedText(text)) {
-    const taken = new Set(existingNames.map(name => name.toLowerCase()));
-    let index = 1, name = "Pasted text.txt";
-    while (taken.has(name.toLowerCase())) name = `Pasted text ${++index}.txt`;
-    return [new File([text], name, { type: "text/plain" })];
+
+  const shouldCompact = options.shouldCompactPastedText ?? shouldCompactPastedText;
+  if (shouldCompact(text)) {
+    return { kind: "pasted-text", text };
   }
+
   return null;
+}
+
+/**
+ * Shared paste-to-files conversion for composers that attach pasted files,
+ * Browser Bridge context, Threadex issue context, and long text via one add handler.
+ */
+export function attachmentFilesFromPaste(data: PasteData, existingNames: readonly string[] = []): File[] | null {
+  const classified = classifyComposerPaste(data);
+  if (!classified) return null;
+  if (classified.kind === "files") return classified.files;
+  if (classified.kind === "browser-bridge-context") return [createBrowserBridgeContextFile(classified.context)];
+  if (classified.kind === "turn-issue-context") return [createTurnIssueContextFile(classified.context)];
+  const name = nextPastedTextFileName(existingNames.map((existingName) => ({
+    id: existingName,
+    name: existingName,
+    type: "text/plain",
+    size: 0
+  })));
+  return [new File([classified.text], name, { type: "text/plain" })];
+}
+
+export function handleComposerAttachmentPaste(
+  event: Pick<ClipboardEvent, "clipboardData" | "preventDefault">,
+  options: {
+    existingNames: readonly string[];
+    disabled?: boolean;
+    onFiles: (files: File[]) => void | Promise<void>;
+  }
+): boolean {
+  const pasted = attachmentFilesFromPaste(event.clipboardData, options.existingNames);
+  if (!pasted) return false;
+  event.preventDefault();
+  if (!options.disabled) {
+    void options.onFiles(pasted);
+  }
+  return true;
 }

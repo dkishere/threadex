@@ -50,6 +50,10 @@
   cursor: pointer;
 }
 
+.subagent-event-static > .subagent-event-header {
+  cursor: default;
+}
+
 .subagent-event-header::-webkit-details-marker {
   display: none;
 }
@@ -442,6 +446,24 @@
   text-align: left;
 }
 
+.steer-event-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.steer-event-origin {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
 .steer-event.pending {
   opacity: 0.7;
 }
@@ -676,6 +698,15 @@
   border-left: 1px solid #e4e4e7;
   color: #64748b;
   font-size: 13px;
+}
+
+.structured-comment-time {
+  display: block;
+  margin: 4px 4px 0 24px;
+  padding-left: 10px;
+  color: #94a3b8;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .structured-comment-activity-details {

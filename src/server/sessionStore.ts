@@ -1,4 +1,4 @@
-import { DEFAULT_MODEL, defaultGearProfiles, type ModelProvider } from "../modelCatalog";
+import { AUTO_MODEL_ORDER, DEFAULT_MODEL, defaultGearProfiles, type ModelProvider } from "../modelCatalog";
 import { isDeepStrictEqual } from "node:util";
 import { cloneJsonDocument } from "./jsonDocument";
 import { ACTOR_ROOM_STORAGE_SCHEMA, actorRoomCore, LegacyActorRoomError, loadActorRoom, migrateLegacyActorRoom, planActorRoomWrite, writeActorRoom,
@@ -12,14 +12,18 @@ import { parseRoundtableConclusion, roundtableResponse, roundtableRunning, round
 import { parseSideChatActorJson, type SideChatActor } from "../sideChatRoom";
 import type { CollaborationFork, CollaborationGroup } from "../collaboration";
 import type { ProcessCommandParameter, ProcessCommandValues } from "../processCommandParameters";
-import { AUTO_MODEL_CHOICES, AUTO_EFFORT_CHOICES, isAutoModel, isAutoEffort, normalizeAutoModel } from "../autoModelCatalog";
+import { AUTO_EFFORT_CHOICES, isAutoEffort, normalizeAutoModel } from "../autoModelCatalog";
 import { acknowledgeGrill, grillAwaitingAck, type GrillSummary, type TurnGrill } from "../turnGrill";
 import { openPostgresSessionConnection, postgresSchemaFromStoreId, type SessionDbConnection, type SessionDbValue } from "./sessionDb";
 import * as claudeAccountStore from "./claudeAccountStore";
+import * as agyAccountStore from "./agyAccountStore";
 import { backfillProviderTurnHistory, ensureProviderThreadSchema, getProviderThread, recordProviderThread, threadProvider } from "./sessionProviderThreads";
 import * as sessionArchive from "./sessionArchiveStore";
 import { ensureSessionArchiveSchema, type NativeArchiveOutcome, type SessionArchiveReason } from "./sessionArchiveStore";
 import type { ClaudeAccountRecord, ClaudeAccountStatusUpdate, ClaudeQuotaSnapshot } from "./claudeAccountStore";
+import type { AgyAccountRecord, AgyAccountStatusUpdate, AgyQuotaSnapshot } from "./agyAccountStore";
+import * as kiroAccountStore from "./kiroAccountStore";
+import type { KiroAccountRecord, KiroAccountStatusUpdate, KiroQuotaSnapshot } from "./kiroAccountStore";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
@@ -105,8 +109,10 @@ const activeSessionDisplaySql = `WITH RECURSIVE direct_activity AS (
 ), active_sessions(session_id) AS (
   SELECT session_id FROM direct_activity
   UNION SELECT m.session_id FROM concurrent_members m
+    -- Only dispatchable queue entries count; turns parked on a usage limit,
+    -- account login or a stop wait without a runner and must not show running.
     WHERE EXISTS (SELECT 1 FROM session_turn t WHERE t.session_id = m.session_id
-      AND t.status = 'todo' AND t.pending_reason IS DISTINCT FROM 'stopped')
+      AND t.status = 'todo' AND COALESCE(t.pending_reason, 'queued') = 'queued')
     OR EXISTS (SELECT 1 FROM jsonb_array_elements(m.group_state->'messages') message
       WHERE COALESCE((message->>'completed')::boolean, false) = false
         AND message->>'state' <> 'cancelled'
@@ -632,7 +638,7 @@ export type SessionTurnEventRecord = {
   created: string;
 };
 
-export type SessionAutoModelProvider = "typesafe" | "openai" | "llm" | "fake" | "fallback";
+export type SessionAutoModelProvider = "typesafe" | "google" | "openai" | "llm" | "fake" | "fallback";
 
 export type SessionSideChatRecord = {
   id: string;
@@ -732,6 +738,8 @@ export type SessionSteerMessageRecord = {
   created: string;
   /** Recorded by durable `steer` events; legacy `steer.accepted` traces have none. */
   source?: string;
+  /** Optional display origin (for example "side-chat") for timeline visibility without granting human authorization. */
+  origin?: string;
 };
 
 type SessionInspectFileChange = {
@@ -2235,65 +2243,71 @@ export class SessionStore {
     const normalizedQuery = query?.trim() || null;
     const projectCwd = typeof cwd === "string" ? cwd : null;
     const searchTerms = normalizedQuery ? parseSessionListSearchTerms(normalizedQuery) : [];
-    const termPredicates = searchTerms.map((_, index) => `(
-              contains(lower(sessions.id), lower($query${index}))
-              OR contains(lower(sessions.cwd), lower($query${index}))
-              OR contains(lower(sessions.title), lower($query${index}))
-              OR contains(lower(sessions.description), lower($query${index}))
-              OR contains(lower(CAST(sessions.keyword_weights AS VARCHAR)), lower($query${index}))
-              OR EXISTS (
-                SELECT 1
-                FROM session_turn
-                WHERE session_turn.session_id = sessions.id
-                  AND (
-                    contains(lower(session_turn.user_input), lower($query${index}))
-                    OR contains(lower(session_turn.agent_response), lower($query${index}))
-                  )
-              )
-              OR EXISTS (
-                SELECT 1
-                FROM session_turn_event
-                WHERE session_turn_event.session_id = sessions.id
-                  AND (
-                    contains(lower(session_turn_event.event_name), lower($query${index}))
-                    OR contains(lower(CAST(session_turn_event.payload AS VARCHAR)), lower($query${index}))
-                  )
-              )
-            )`);
-    const searchSql = termPredicates.length > 0 ? `AND (${termPredicates.join(" OR ")})` : "";
+    const searchParams = Object.fromEntries(
+      searchTerms.map((term, index) => [`query${index}`, toIlikeContainsPattern(term)])
+    );
     const projectSql = projectCwd !== null ? "AND sessions.cwd = $cwd" : "";
     const matchCount = (expressionForTerm: (index: number) => string) =>
       searchTerms.length > 0
         ? searchTerms.map((_, index) => `CASE WHEN ${expressionForTerm(index)} THEN 1 ELSE 0 END`).join(" + ")
         : "0";
     const keywordMatchCount = matchCount(
-      (index) => `contains(lower(CAST(sessions.keyword_weights AS VARCHAR)), lower($query${index}))`
+      (index) => `CAST(cs.keyword_weights AS VARCHAR) ILIKE $query${index} ESCAPE '\\'`
     );
     const titleMatchCount = matchCount(
-      (index) => `contains(lower(sessions.title), lower($query${index}))`
+      (index) => `cs.title ILIKE $query${index} ESCAPE '\\'`
     );
     const userPromptMatchCount = matchCount(
-      (index) => `EXISTS (
-        SELECT 1
-        FROM session_turn AS prompt_turn
-        WHERE prompt_turn.session_id = sessions.id
-          AND contains(lower(prompt_turn.user_input), lower($query${index}))
-      )`
+      (index) => `COALESCE(tm.user_term_${index}, FALSE)`
     );
     const agentTextMatchCount = matchCount(
-      (index) => `EXISTS (
-        SELECT 1
-        FROM session_turn AS agent_turn
-        WHERE agent_turn.session_id = sessions.id
-          AND contains(lower(agent_turn.agent_response), lower($query${index}))
+      (index) => `COALESCE(tm.agent_term_${index}, FALSE)`
+    );
+    const otherMatchCount = matchCount(
+      (index) => `(
+        cs.id ILIKE $query${index} ESCAPE '\\'
+        OR cs.cwd ILIKE $query${index} ESCAPE '\\'
+        OR cs.description ILIKE $query${index} ESCAPE '\\'
+        OR COALESCE(em.event_term_${index}, FALSE)
       )`
     );
+    const anyTermMatchedSql = searchTerms
+      .map(
+        (_, index) => `(
+          cs.id ILIKE $query${index} ESCAPE '\\'
+          OR cs.cwd ILIKE $query${index} ESCAPE '\\'
+          OR cs.title ILIKE $query${index} ESCAPE '\\'
+          OR cs.description ILIKE $query${index} ESCAPE '\\'
+          OR CAST(cs.keyword_weights AS VARCHAR) ILIKE $query${index} ESCAPE '\\'
+          OR COALESCE(tm.user_term_${index}, FALSE)
+          OR COALESCE(tm.agent_term_${index}, FALSE)
+          OR COALESCE(em.event_term_${index}, FALSE)
+        )`
+      )
+      .join(" OR ");
+    const turnAnyPredicate = searchTerms
+      .map(
+        (_, index) => `(st.user_input ILIKE $query${index} ESCAPE '\\' OR st.agent_response ILIKE $query${index} ESCAPE '\\')`
+      )
+      .join(" OR ");
+    const turnTermAggregates = searchTerms
+      .map(
+        (_, index) => `bool_or(st.user_input ILIKE $query${index} ESCAPE '\\') AS user_term_${index},
+            bool_or(st.agent_response ILIKE $query${index} ESCAPE '\\') AS agent_term_${index}`
+      )
+      .join(",\n            ");
+    const eventAnyPredicate = searchTerms
+      .map((_, index) => `de.event_name ILIKE $query${index} ESCAPE '\\'`)
+      .join(" OR ");
+    const eventTermAggregates = searchTerms
+      .map((_, index) => `bool_or(de.event_name ILIKE $query${index} ESCAPE '\\') AS event_term_${index}`)
+      .join(",\n            ");
     const matchedTurnUserPredicate = searchTerms
-      .map((_, index) => `contains(lower(matched_turn.user_input), lower($query${index}))`)
+      .map((_, index) => `matched_turn.user_input ILIKE $query${index} ESCAPE '\\'`)
       .join(" OR ");
     const matchedTurnPredicate = searchTerms
       .map(
-        (_, index) => `(contains(lower(matched_turn.user_input), lower($query${index})) OR contains(lower(matched_turn.agent_response), lower($query${index})))`
+        (_, index) => `(matched_turn.user_input ILIKE $query${index} ESCAPE '\\' OR matched_turn.agent_response ILIKE $query${index} ESCAPE '\\')`
       )
       .join(" OR ");
     const matchedTurnSql = searchTerms.length > 0
@@ -2303,55 +2317,152 @@ export class SessionStore {
             ELSE matched_turn.agent_response
           END
           FROM session_turn AS matched_turn
-          WHERE matched_turn.session_id = sessions.id
+          WHERE matched_turn.session_id = paged_sessions.id
             AND (${matchedTurnPredicate})
           ORDER BY matched_turn.created DESC, matched_turn.id DESC
           LIMIT 1
         ) AS matched_turn`
       : "NULL AS matched_turn";
-    const otherMatchCount = matchCount(
-      (index) => `(
-        contains(lower(sessions.id), lower($query${index}))
-        OR contains(lower(sessions.cwd), lower($query${index}))
-        OR contains(lower(sessions.description), lower($query${index}))
-        OR EXISTS (
-          SELECT 1
-          FROM session_turn_event AS other_event
-          WHERE other_event.session_id = sessions.id
-            AND (
-              contains(lower(other_event.event_name), lower($query${index}))
-              OR contains(lower(CAST(other_event.payload AS VARCHAR)), lower($query${index}))
+    const searchCtesSql = searchTerms.length > 0
+      ? `,
+          turn_matches AS (
+            SELECT
+              st.session_id,
+              ${turnTermAggregates}
+            FROM session_turn AS st
+            JOIN candidate_sessions AS cs ON cs.id = st.session_id
+            WHERE ${turnAnyPredicate}
+            GROUP BY st.session_id
+          ),
+          distinct_events AS (
+            (
+              SELECT e.session_id, e.event_name
+              FROM candidate_sessions AS cs
+              JOIN LATERAL (
+                SELECT session_id, event_name
+                FROM session_turn_event
+                WHERE session_id = cs.id
+                ORDER BY session_id, event_name
+                LIMIT 1
+              ) AS e ON TRUE
             )
-        )
-      )`
-    );
-    const relevanceSql = termPredicates.length > 0
-      ? `${keywordMatchCount} DESC, ${titleMatchCount} DESC, ${userPromptMatchCount} DESC, ${agentTextMatchCount} DESC, ${otherMatchCount} DESC, updated DESC,`
-      : "updated DESC,";
+            UNION ALL
+            SELECT next_e.session_id, next_e.event_name
+            FROM distinct_events AS de
+            JOIN LATERAL (
+              SELECT session_id, event_name
+              FROM session_turn_event
+              WHERE session_id = de.session_id AND event_name > de.event_name
+              ORDER BY session_id, event_name
+              LIMIT 1
+            ) AS next_e ON TRUE
+          ),
+          event_matches AS (
+            SELECT
+              de.session_id,
+              ${eventTermAggregates}
+            FROM distinct_events AS de
+            WHERE ${eventAnyPredicate}
+            GROUP BY de.session_id
+          ),
+          matched_sessions AS (
+            SELECT
+              cs.*,
+              (${keywordMatchCount}) AS keyword_match_count,
+              (${titleMatchCount}) AS title_match_count,
+              (${userPromptMatchCount}) AS user_prompt_match_count,
+              (${agentTextMatchCount}) AS agent_text_match_count,
+              (${otherMatchCount}) AS other_match_count,
+              count(*) OVER() AS total_count
+            FROM candidate_sessions AS cs
+            LEFT JOIN turn_matches AS tm ON tm.session_id = cs.id
+            LEFT JOIN event_matches AS em ON em.session_id = cs.id
+            WHERE ${anyTermMatchedSql}
+          ),
+          paged_sessions AS (
+            SELECT *
+            FROM matched_sessions
+            ORDER BY
+              keyword_match_count DESC,
+              title_match_count DESC,
+              user_prompt_match_count DESC,
+              agent_text_match_count DESC,
+              other_match_count DESC,
+              updated DESC,
+              created DESC,
+              id DESC
+            LIMIT $limitPlusOne OFFSET $offset
+          )`
+      : `,
+          matched_sessions AS (
+            SELECT
+              cs.*,
+              count(*) OVER() AS total_count
+            FROM candidate_sessions AS cs
+          ),
+          paged_sessions AS (
+            SELECT *
+            FROM matched_sessions
+            ORDER BY updated DESC, created DESC, id DESC
+            LIMIT $limitPlusOne OFFSET $offset
+          )`;
+    const withKeyword = searchTerms.length > 0 ? "WITH RECURSIVE" : "WITH";
+    const baseParams: Record<string, SessionDbValue> = {
+      workspaceId,
+      ...(projectCwd !== null ? { cwd: projectCwd } : {}),
+      ...searchParams
+    };
     return this.read(async (connection) => {
       const result = await connection.run(
         `
+          ${withKeyword} candidate_sessions AS (
+            SELECT
+              id,
+              thread_id,
+              workspace_id,
+              cwd,
+              account_id,
+              keyword_weights,
+              title,
+              title_source,
+              description,
+              parent_session_id,
+              forked_from_turn_id,
+              achieved_at,
+              created,
+              updated
+            FROM sessions
+            WHERE workspace_id = $workspaceId
+              AND achieved_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM workspace_manager m WHERE m.session_id = sessions.id)
+              AND NOT EXISTS (SELECT 1 FROM workspace_manager_archive a WHERE a.session_id = sessions.id)
+              ${projectSql}
+              AND NOT ${emptyNativeSessionAliasSql}
+              AND NOT ${concurrentWorkerSessionSql}
+          )
+          ${searchCtesSql}
           SELECT
-            id,
-            thread_id,
-            workspace_id,
-            cwd,
-            account_id,
-            CAST(keyword_weights AS VARCHAR) AS keyword_weights,
-            title,
-            title_source,
-            description,
-            parent_session_id,
-            forked_from_turn_id,
-            CAST(achieved_at AS VARCHAR) AS achieved_at,
-            CAST(created AS VARCHAR) AS created,
-            CAST(updated AS VARCHAR) AS updated,
-            (SELECT count(*) FROM session_turn WHERE session_turn.session_id = sessions.id) AS turn_count,
+            paged_sessions.id,
+            paged_sessions.thread_id,
+            paged_sessions.workspace_id,
+            paged_sessions.cwd,
+            paged_sessions.account_id,
+            CAST(paged_sessions.keyword_weights AS VARCHAR) AS keyword_weights,
+            paged_sessions.title,
+            paged_sessions.title_source,
+            paged_sessions.description,
+            paged_sessions.parent_session_id,
+            paged_sessions.forked_from_turn_id,
+            CAST(paged_sessions.achieved_at AS VARCHAR) AS achieved_at,
+            CAST(paged_sessions.created AS VARCHAR) AS created,
+            CAST(paged_sessions.updated AS VARCHAR) AS updated,
+            paged_sessions.total_count,
+            (SELECT count(*) FROM session_turn WHERE session_turn.session_id = paged_sessions.id) AS turn_count,
             COALESCE((SELECT CAST(sum(
               coalesce(turn_usage_totals.input_tokens, session_turn.token_in)
               + coalesce(turn_usage_totals.output_tokens, session_turn.token_out)
             ) AS BIGINT) FROM session_turn ${turnTokenUsageJoinSql}
-              WHERE session_turn.session_id = sessions.id), 0) AS token_count,
+              WHERE session_turn.session_id = paged_sessions.id), 0) AS token_count,
             CAST(COALESCE((
               SELECT json_agg(
                 json_build_object(
@@ -2386,7 +2497,7 @@ export class SessionStore {
                 FROM session_turn
                 ${turnTokenUsageJoinSql}
                 LEFT JOIN token_usage AS agent_usage ON agent_usage.id = 'agent:turn:' || session_turn.id
-                WHERE session_turn.session_id = sessions.id
+                WHERE session_turn.session_id = paged_sessions.id
                 GROUP BY COALESCE(NULLIF(agent_usage.model, ''), 'Unknown')
               ) AS session_model_usage
             ), '[]'::json) AS VARCHAR) AS model_token_usage,
@@ -2399,58 +2510,101 @@ export class SessionStore {
                 -- A subagent resumed in a later turn is still one agent.
                 'agentCount', (SELECT count(DISTINCT json_extract_string(subagent_usage.metadata, '$.agentId'))
                   FROM token_usage AS subagent_usage
-                  WHERE subagent_usage.session_id = sessions.id AND subagent_usage.usage_type = 'subagent')
+                  WHERE subagent_usage.session_id = paged_sessions.id AND subagent_usage.usage_type = 'subagent')
               ) AS VARCHAR)
               FROM session_turn
               ${turnSubagentTokenUsageJoinSql}
-              WHERE session_turn.session_id = sessions.id
+              WHERE session_turn.session_id = paged_sessions.id
               HAVING sum(turn_subagent_usage_totals.agent_count) > 0
             ) AS subagent_token_usage,
             ${matchedTurnSql}
-          FROM sessions
-          WHERE workspace_id = $workspaceId
-            AND achieved_at IS NULL
-            AND NOT EXISTS (SELECT 1 FROM workspace_manager m WHERE m.session_id = sessions.id)
-            AND NOT EXISTS (SELECT 1 FROM workspace_manager_archive a WHERE a.session_id = sessions.id)
-            ${projectSql}
-            ${searchSql}
-            AND NOT ${emptyNativeSessionAliasSql}
-            AND NOT ${concurrentWorkerSessionSql}
-          ORDER BY ${relevanceSql} created DESC, id DESC
-          LIMIT $limitPlusOne OFFSET $offset
+          FROM paged_sessions
         `,
         {
-          workspaceId,
-          ...(projectCwd !== null ? { cwd: projectCwd } : {}),
+          ...baseParams,
           offset: pageOffset,
-          limitPlusOne: pageLimit + 1,
-          ...Object.fromEntries(searchTerms.map((term, index) => [`query${index}`, term]))
+          limitPlusOne: pageLimit + 1
         }
       );
-      const totalResult = await connection.run(
-        `
-          SELECT count(*) AS total
-          FROM sessions
-          WHERE workspace_id = $workspaceId
-            AND achieved_at IS NULL
-            AND NOT EXISTS (SELECT 1 FROM workspace_manager m WHERE m.session_id = sessions.id)
-            AND NOT EXISTS (SELECT 1 FROM workspace_manager_archive a WHERE a.session_id = sessions.id)
-            ${projectSql}
-            ${searchSql}
-            AND NOT ${emptyNativeSessionAliasSql}
-            AND NOT ${concurrentWorkerSessionSql}
-        `,
-        {
-          workspaceId,
-          ...(projectCwd !== null ? { cwd: projectCwd } : {}),
-          ...Object.fromEntries(searchTerms.map((term, index) => [`query${index}`, term]))
-        }
-      );
-      const records = (await result.getRowObjectsJS()).map(toSessionRecord);
+      const rawRows = await result.getRowObjectsJS();
+      let total = rawRows.length > 0 ? numberValue(rawRows[0]?.total_count) : 0;
+      if (rawRows.length === 0 && pageOffset > 0) {
+        const totalResult = await connection.run(
+          `
+            ${withKeyword} candidate_sessions AS (
+              SELECT
+                id,
+                cwd,
+                keyword_weights,
+                title,
+                description
+              FROM sessions
+              WHERE workspace_id = $workspaceId
+                AND achieved_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM workspace_manager m WHERE m.session_id = sessions.id)
+                AND NOT EXISTS (SELECT 1 FROM workspace_manager_archive a WHERE a.session_id = sessions.id)
+                ${projectSql}
+                AND NOT ${emptyNativeSessionAliasSql}
+                AND NOT ${concurrentWorkerSessionSql}
+            )
+            ${searchTerms.length > 0
+              ? `,
+                turn_matches AS (
+                  SELECT
+                    st.session_id,
+                    ${turnTermAggregates}
+                  FROM session_turn AS st
+                  JOIN candidate_sessions AS cs ON cs.id = st.session_id
+                  WHERE ${turnAnyPredicate}
+                  GROUP BY st.session_id
+                ),
+                distinct_events AS (
+                  (
+                    SELECT e.session_id, e.event_name
+                    FROM candidate_sessions AS cs
+                    JOIN LATERAL (
+                      SELECT session_id, event_name
+                      FROM session_turn_event
+                      WHERE session_id = cs.id
+                      ORDER BY session_id, event_name
+                      LIMIT 1
+                    ) AS e ON TRUE
+                  )
+                  UNION ALL
+                  SELECT next_e.session_id, next_e.event_name
+                  FROM distinct_events AS de
+                  JOIN LATERAL (
+                    SELECT session_id, event_name
+                    FROM session_turn_event
+                    WHERE session_id = de.session_id AND event_name > de.event_name
+                    ORDER BY session_id, event_name
+                    LIMIT 1
+                  ) AS next_e ON TRUE
+                ),
+                event_matches AS (
+                  SELECT
+                    de.session_id,
+                    ${eventTermAggregates}
+                  FROM distinct_events AS de
+                  WHERE ${eventAnyPredicate}
+                  GROUP BY de.session_id
+                )
+                SELECT count(*) AS total
+                FROM candidate_sessions AS cs
+                LEFT JOIN turn_matches AS tm ON tm.session_id = cs.id
+                LEFT JOIN event_matches AS em ON em.session_id = cs.id
+                WHERE ${anyTermMatchedSql}`
+              : "SELECT count(*) AS total FROM candidate_sessions"}
+          `,
+          baseParams
+        );
+        total = numberValue((await totalResult.getRowObjectsJS())[0]?.total);
+      }
+      const records = rawRows.map(toSessionRecord);
       return {
         sessions: records.slice(0, pageLimit),
         hasMore: records.length > pageLimit,
-        total: numberValue((await totalResult.getRowObjectsJS())[0]?.total),
+        total,
         nextOffset: records.length > pageLimit ? pageOffset + records.slice(0, pageLimit).length : null
       };
     });
@@ -2966,8 +3120,45 @@ export class SessionStore {
     });
   }
 
-  async saveRoundtableRound(round: RoundtableRound, expectedRevision: number): Promise<void> {
-    await this.transaction(async connection => {
+  async recordRoundtableHostSteer(input: { sessionId: string; turnId: string; commandId: string; message: string }): Promise<boolean> {
+    return this.transaction(async connection => {
+      const rows = await (await connection.run(`SELECT document FROM session_roundtable_round
+        WHERE turn_id = $turnId AND session_id = $sessionId FOR UPDATE`, input)).getRowObjectsJS();
+      const round = rows[0] ? JSON.parse(String(rows[0].document)) as RoundtableRound : null;
+      if (!round) return false;
+      const steers = await this.listRoundtableHostSteersWithConnection(connection, input.sessionId, input.turnId);
+      const existing = steers.find(steer => steer.id === input.commandId);
+      if (existing) return existing.content === input.message;
+      if (round.status !== "context" && round.status !== "actors") return false;
+      await this.recordSessionTurnEventWithConnection(connection, {
+        id: `roundtable-steer:${input.turnId}:${input.commandId}`, sessionId: input.sessionId, turnId: input.turnId,
+        eventName: "steer", refreshRunnerHeartbeat: false,
+        payload: { id: input.commandId, content: input.message, source: "user", origin: "roundtable-host", attachments: [] }
+      });
+      return true;
+    });
+  }
+
+  async listRoundtableHostSteers(sessionId: string, turnId: string) {
+    return this.read(connection => this.listRoundtableHostSteersWithConnection(connection, sessionId, turnId));
+  }
+
+  private async listRoundtableHostSteersWithConnection(connection: SessionDbConnection, sessionId: string, turnId: string) {
+    const steers = await this.listSessionSteerMessagesWithConnection(connection, sessionId, [turnId]);
+    return (steers[turnId] ?? []).filter(steer => steer.origin === "roundtable-host");
+  }
+
+  async saveRoundtableRound(round: RoundtableRound, expectedRevision: number): Promise<RoundtableRound> {
+    return this.transaction(async connection => {
+      // A steer and the actor-to-host handoff must agree on which side owns delivery.
+      // With one answer we normally bypass the host, but saved guidance needs that synthesis step.
+      if (round.status === "done" && round.answers.filter(answer => answer.status === "done").length === 1) {
+        await connection.run(`SELECT turn_id FROM session_roundtable_round
+          WHERE turn_id = $turnId AND session_id = $sessionId FOR UPDATE`, { turnId: round.turnId, sessionId: round.sessionId });
+        if ((await this.listRoundtableHostSteersWithConnection(connection, round.sessionId, round.turnId)).length) {
+          round = { ...round, status: "host", summary: "" };
+        }
+      }
       const result = await connection.run(`UPDATE session_roundtable_round SET revision = $revision, document = $document
         WHERE turn_id = $turnId AND session_id = $sessionId AND revision = $expectedRevision`, {
         turnId: round.turnId, sessionId: round.sessionId, revision: round.revision, expectedRevision, document: JSON.stringify(round)
@@ -2982,6 +3173,7 @@ export class SessionStore {
         event: status === "done" ? "result" : "roundtable.progress"
       });
       if (status === "done") await this.refreshSessionTurnFtsIndex(connection);
+      return round;
     });
   }
 
@@ -4510,14 +4702,15 @@ export class SessionStore {
 
   /** A fresh turn may choose a cheaper model; within-turn upgrades remain monotonic. */
   async selectSessionAutoModel(input: { sessionId: string; model: string; effort: string; preserveUpgrades?: boolean }): Promise<SessionAutoModelConfig> {
-    if (!isAutoModel(input.model) || !isAutoEffort(input.effort)) throw new Error("Invalid Auto model selection.");
+    const selectedModel = normalizeAutoModel(input.model);
+    if (!selectedModel || !isAutoEffort(input.effort)) throw new Error("Invalid Auto model selection.");
     return this.write(async (connection) => {
       const current = await this.getSessionAutoModelWithConnection(connection, input.sessionId);
       if (!current.enabled) throw new Error("Auto model is not enabled for this session.");
       // Retry replay must not undo a live upgrade, even if its event was not saved.
-      const modelOrder = Object.keys(AUTO_MODEL_CHOICES);
+      const modelOrder: readonly string[] = AUTO_MODEL_ORDER;
       const effortOrder = Object.keys(AUTO_EFFORT_CHOICES);
-      const model = input.preserveUpgrades && modelOrder.indexOf(current.model) > modelOrder.indexOf(input.model) ? current.model : input.model;
+      const model = input.preserveUpgrades && modelOrder.indexOf(current.model) > modelOrder.indexOf(selectedModel) ? current.model : selectedModel;
       const effort = input.preserveUpgrades && effortOrder.indexOf(current.effort) > effortOrder.indexOf(input.effort) ? current.effort : input.effort;
       if (input.preserveUpgrades && model === current.model && effort === current.effort) return current;
       await connection.run(
@@ -4540,15 +4733,16 @@ export class SessionStore {
       if (!current.enabled) {
         throw new Error("Auto model is not enabled for this session.");
       }
-      const modelOrder = Object.keys(AUTO_MODEL_CHOICES);
+      const modelOrder: readonly string[] = AUTO_MODEL_ORDER;
       const effortOrder = Object.keys(AUTO_EFFORT_CHOICES);
       const currentModelRank = modelOrder.indexOf(current.model);
-      const requestedModelRank = modelOrder.indexOf(input.model);
+      const requestedModel = normalizeAutoModel(input.model);
       const currentEffortRank = effortOrder.indexOf(current.effort);
       const requestedEffortRank = effortOrder.indexOf(input.effort);
-      if (requestedModelRank < 0 || requestedEffortRank < 0) {
-        throw new Error("Auto model upgrades support GPT-6 Luna, Sol, or Astra with low through ultra effort.");
+      if (!requestedModel || requestedEffortRank < 0) {
+        throw new Error(`Auto model upgrades support ${AUTO_MODEL_ORDER.join(", ")} with low through ultra effort.`);
       }
+      const requestedModelRank = modelOrder.indexOf(requestedModel);
       if (requestedModelRank < currentModelRank || requestedEffortRank < currentEffortRank) {
         throw new Error(`Auto model cannot downgrade from ${current.model} ${current.effort}.`);
       }
@@ -4561,7 +4755,7 @@ export class SessionStore {
           SET model = $model, effort = $effort, revision = revision + 1, updated = now()
           WHERE session_id = $sessionId AND enabled = true
         `,
-        { sessionId: input.sessionId, model: input.model, effort: input.effort }
+        { sessionId: input.sessionId, model: requestedModel, effort: input.effort }
       );
       return this.getSessionAutoModelWithConnection(connection, input.sessionId);
     });
@@ -4573,6 +4767,23 @@ export class SessionStore {
 
   async getSessionProviderThread(input: Parameters<typeof getProviderThread>[1]) {
     return this.transaction(connection => getProviderThread(connection, input));
+  }
+
+  async sessionHasCodexTurnInThread(sessionId: string, threadId: string) {
+    return this.read(async connection => {
+      const result = await connection.run(`SELECT 1 FROM session_turn
+        WHERE session_id = $sessionId AND native_thread_id = $threadId AND provider = 'codex' LIMIT 1`,
+      { sessionId, threadId });
+      return (await result.getRowObjectsJS()).length > 0;
+    });
+  }
+
+  async listSessionAgentResponses(sessionId: string): Promise<string[]> {
+    return this.read(async connection => {
+      const result = await connection.run(`SELECT agent_response FROM session_turn
+        WHERE session_id = $sessionId AND agent_response <> '' ORDER BY created DESC`, { sessionId });
+      return (await result.getRowObjectsJS()).map(row => stringValue(row.agent_response));
+    });
   }
 
   async recordSessionProviderThread(input: Parameters<typeof recordProviderThread>[1]) {
@@ -4950,13 +5161,8 @@ export class SessionStore {
 
     return this.read(async (connection) => {
       if (query) {
-        try {
-          const ftsResult = await this.searchSessionsWithFts(connection, input, query, limit, offset, maxTextChars);
-          return { ...ftsResult, mode: "fts" as const };
-        } catch {
-          const fallback = await this.searchSessionsWithContains(connection, input, query, limit, offset, maxTextChars);
-          return { ...fallback, mode: "contains" as const };
-        }
+        const result = await this.searchSessionsWithContains(connection, input, query, limit, offset, maxTextChars);
+        return { ...result, mode: "contains" as const };
       }
 
       const recent = await this.searchSessionsWithContains(connection, input, null, limit, offset, maxTextChars);
@@ -5027,14 +5233,29 @@ export class SessionStore {
     }
 
     return this.read(async (connection) => {
-      const keywordColumns = keywords
+      const turnAnyPredicate = keywords
         .map(
           (_, index) =>
-            `max(CASE WHEN contains(lower(content), lower($keyword${index})) THEN 1 ELSE 0 END) AS keyword_${index}`
+            `(st.user_input ILIKE $keyword${index} ESCAPE '\\' OR st.agent_response ILIKE $keyword${index} ESCAPE '\\')`
         )
+        .join(" OR ");
+      const turnKeywordColumns = keywords
+        .map(
+          (_, index) =>
+            `bool_or(st.user_input ILIKE $keyword${index} ESCAPE '\\' OR st.agent_response ILIKE $keyword${index} ESCAPE '\\') AS keyword_${index}`
+        )
+        .join(",\n            ");
+      const eventAnyPredicate = keywords
+        .map((_, index) => `de.event_name ILIKE $keyword${index} ESCAPE '\\'`)
+        .join(" OR ");
+      const eventKeywordColumns = keywords
+        .map((_, index) => `bool_or(de.event_name ILIKE $keyword${index} ESCAPE '\\') AS keyword_${index}`)
+        .join(",\n            ");
+      const mergedKeywordColumns = keywords
+        .map((_, index) => `bool_or(keyword_${index}) AS keyword_${index}`)
         .join(",\n          ");
       const params: Record<string, SessionDbValue> = Object.fromEntries(
-        keywords.map((keyword, index) => [`keyword${index}`, keyword])
+        keywords.map((keyword, index) => [`keyword${index}`, toIlikeContainsPattern(keyword)])
       );
       const workspaceFilter = workspaceId ? "WHERE sessions.workspace_id = $workspaceId" : "";
       if (workspaceId) {
@@ -5043,26 +5264,60 @@ export class SessionStore {
 
       const result = await connection.run(
         `
+          WITH RECURSIVE scoped_sessions AS (
+            SELECT id
+            FROM sessions
+            ${workspaceFilter}
+          ),
+          turn_matches AS (
+            SELECT
+              st.session_id,
+              ${turnKeywordColumns}
+            FROM session_turn AS st
+            JOIN scoped_sessions AS ss ON ss.id = st.session_id
+            WHERE ${turnAnyPredicate}
+            GROUP BY st.session_id
+          ),
+          distinct_events AS (
+            (
+              SELECT e.session_id, e.event_name
+              FROM scoped_sessions AS ss
+              JOIN LATERAL (
+                SELECT session_id, event_name
+                FROM session_turn_event
+                WHERE session_id = ss.id
+                ORDER BY session_id, event_name
+                LIMIT 1
+              ) AS e ON TRUE
+            )
+            UNION ALL
+            SELECT next_e.session_id, next_e.event_name
+            FROM distinct_events AS de
+            JOIN LATERAL (
+              SELECT session_id, event_name
+              FROM session_turn_event
+              WHERE session_id = de.session_id AND event_name > de.event_name
+              ORDER BY session_id, event_name
+              LIMIT 1
+            ) AS next_e ON TRUE
+          ),
+          event_matches AS (
+            SELECT
+              de.session_id,
+              ${eventKeywordColumns}
+            FROM distinct_events AS de
+            WHERE ${eventAnyPredicate}
+            GROUP BY de.session_id
+          ),
+          combined AS (
+            SELECT * FROM turn_matches
+            UNION ALL
+            SELECT * FROM event_matches
+          )
           SELECT
             session_id,
-            ${keywordColumns}
-          FROM (
-            SELECT session_turn.session_id, session_turn.user_input AS content
-            FROM session_turn
-            JOIN sessions ON sessions.id = session_turn.session_id
-            ${workspaceFilter}
-            UNION ALL
-            SELECT session_turn.session_id, session_turn.agent_response AS content
-            FROM session_turn
-            JOIN sessions ON sessions.id = session_turn.session_id
-            ${workspaceFilter}
-            UNION ALL
-            SELECT session_turn_event.session_id, CAST(session_turn_event.payload AS VARCHAR) AS content
-            FROM session_turn_event
-            JOIN sessions ON sessions.id = session_turn_event.session_id
-            ${workspaceFilter}
-          ) AS searchable_content
-          WHERE content IS NOT NULL AND content <> ''
+            ${mergedKeywordColumns}
+          FROM combined
           GROUP BY session_id
         `,
         params
@@ -5076,7 +5331,7 @@ export class SessionStore {
         }
         const matchedKeywords = new Set<string>();
         keywords.forEach((keyword, index) => {
-          if (numberValue(record[`keyword_${index}`]) > 0) {
+          if (Boolean(record[`keyword_${index}`])) {
             matchedKeywords.add(keyword);
           }
         });
@@ -5199,8 +5454,12 @@ export class SessionStore {
     return this.read(async (connection) => this.listSessionDeveloperInstructionsWithConnection(connection, sessionId, turnIds));
   }
 
-  async listSessionSteerMessages(sessionId: string, turnIds?: string[]): Promise<Record<string, SessionSteerMessageRecord[]>> {
-    return this.read(async (connection) => this.listSessionSteerMessagesWithConnection(connection, sessionId, turnIds));
+  async listSessionSteerMessages(
+    sessionId: string,
+    turnIds?: string[],
+    options?: { includeVisibleAutomation?: boolean }
+  ): Promise<Record<string, SessionSteerMessageRecord[]>> {
+    return this.read(async (connection) => this.listSessionSteerMessagesWithConnection(connection, sessionId, turnIds, options));
   }
 
   /** Whether a signed-in user approved Claude sandbox escapes for this session. */
@@ -6962,6 +7221,116 @@ export class SessionStore {
     return this.read((connection) => claudeAccountStore.resolveClaudeAccount(connection, input));
   }
 
+  // Antigravity (agy) accounts (see agyAccountStore.ts); separate from Codex and Claude accounts.
+  async listAgyAccounts(): Promise<AgyAccountRecord[]> {
+    return this.read((connection) => agyAccountStore.listAgyAccounts(connection));
+  }
+
+  async getAgyAccount(id: string): Promise<AgyAccountRecord | null> {
+    return this.read((connection) => agyAccountStore.getAgyAccount(connection, id));
+  }
+
+  async createAgyAccount(input: { id: string; name: string; configDir: string }): Promise<AgyAccountRecord> {
+    return this.write((connection) => agyAccountStore.createAgyAccount(connection, input));
+  }
+
+  async renameAgyAccount(id: string, name: string): Promise<AgyAccountRecord | null> {
+    return this.write((connection) => agyAccountStore.renameAgyAccount(connection, id, name));
+  }
+
+  async updateAgyAccountStatus(id: string, update: AgyAccountStatusUpdate): Promise<AgyAccountRecord | null> {
+    return this.write((connection) => agyAccountStore.updateAgyAccountStatus(connection, id, update));
+  }
+
+  async mergeAgyAccountQuota(id: string, patch: AgyQuotaSnapshot, quotaError: string | null = null): Promise<AgyAccountRecord | null> {
+    return this.write((connection) => agyAccountStore.mergeAgyAccountQuota(connection, id, patch, quotaError));
+  }
+
+  async touchAgyAccount(id: string): Promise<void> {
+    await this.write((connection) => agyAccountStore.touchAgyAccount(connection, id));
+  }
+
+  async deleteAgyAccount(id: string): Promise<boolean> {
+    return this.write((connection) => agyAccountStore.deleteAgyAccount(connection, id));
+  }
+
+  async getWorkspaceAgyAccountId(workspaceId: string): Promise<string | null> {
+    return this.read((connection) => agyAccountStore.getWorkspaceAgyAccountId(connection, workspaceId));
+  }
+
+  async setWorkspaceAgyAccount(workspaceId: string, accountId: string | null): Promise<void> {
+    await this.write((connection) => agyAccountStore.setWorkspaceAgyAccount(connection, workspaceId, accountId));
+  }
+
+  async getSessionAgyAccountId(sessionId: string): Promise<string | null> {
+    return this.read((connection) => agyAccountStore.getSessionAgyAccountId(connection, sessionId));
+  }
+
+  async setSessionAgyAccount(sessionId: string, accountId: string | null): Promise<void> {
+    await this.write((connection) => agyAccountStore.setSessionAgyAccount(connection, sessionId, accountId));
+  }
+
+  async resolveAgyAccount(input: { workspaceId: string; sessionId?: string | null }): Promise<AgyAccountRecord | null> {
+    return this.read((connection) => agyAccountStore.resolveAgyAccount(connection, input));
+  }
+
+  // Kiro accounts (see kiroAccountStore.ts); separate from Codex, Claude and Antigravity accounts.
+  async listKiroAccounts(): Promise<KiroAccountRecord[]> {
+    return this.read((connection) => kiroAccountStore.listKiroAccounts(connection));
+  }
+
+  async getKiroAccount(id: string): Promise<KiroAccountRecord | null> {
+    return this.read((connection) => kiroAccountStore.getKiroAccount(connection, id));
+  }
+
+  async createKiroAccount(input: { id: string; name: string; configDir: string }): Promise<KiroAccountRecord> {
+    return this.write((connection) => kiroAccountStore.createKiroAccount(connection, input));
+  }
+
+  async renameKiroAccount(id: string, name: string): Promise<KiroAccountRecord | null> {
+    return this.write((connection) => kiroAccountStore.renameKiroAccount(connection, id, name));
+  }
+
+  async updateKiroAccountStatus(id: string, update: KiroAccountStatusUpdate): Promise<KiroAccountRecord | null> {
+    return this.write((connection) => kiroAccountStore.updateKiroAccountStatus(connection, id, update));
+  }
+
+  async setKiroAccountLimit(id: string, limitResetsAt: number | null, statusError: string | null): Promise<KiroAccountRecord | null> {
+    return this.write((connection) => kiroAccountStore.setKiroAccountLimit(connection, id, limitResetsAt, statusError));
+  }
+
+  async touchKiroAccount(id: string): Promise<void> {
+    await this.write((connection) => kiroAccountStore.touchKiroAccount(connection, id));
+  }
+
+  async saveKiroAccountQuota(id: string, snapshot: KiroQuotaSnapshot | null, statusError: string | null): Promise<KiroAccountRecord | null> {
+    return this.write((connection) => kiroAccountStore.saveKiroAccountQuota(connection, id, snapshot, statusError));
+  }
+
+  async deleteKiroAccount(id: string): Promise<boolean> {
+    return this.write((connection) => kiroAccountStore.deleteKiroAccount(connection, id));
+  }
+
+  async getWorkspaceKiroAccountId(workspaceId: string): Promise<string | null> {
+    return this.read((connection) => kiroAccountStore.getWorkspaceKiroAccountId(connection, workspaceId));
+  }
+
+  async setWorkspaceKiroAccount(workspaceId: string, accountId: string | null): Promise<void> {
+    await this.write((connection) => kiroAccountStore.setWorkspaceKiroAccount(connection, workspaceId, accountId));
+  }
+
+  async getSessionKiroAccountId(sessionId: string): Promise<string | null> {
+    return this.read((connection) => kiroAccountStore.getSessionKiroAccountId(connection, sessionId));
+  }
+
+  async setSessionKiroAccount(sessionId: string, accountId: string | null): Promise<void> {
+    await this.write((connection) => kiroAccountStore.setSessionKiroAccount(connection, sessionId, accountId));
+  }
+
+  async resolveKiroAccount(input: { workspaceId: string; sessionId?: string | null }): Promise<KiroAccountRecord | null> {
+    return this.read((connection) => kiroAccountStore.resolveKiroAccount(connection, input));
+  }
+
   async switchAccount(id: string | null, workspaceId?: string): Promise<AccountRecord | null> {
     return this.write(async (connection) => {
       const targetWorkspaceId = workspaceId ?? await this.getActiveWorkspaceIdWithConnection(connection);
@@ -7049,7 +7418,8 @@ export class SessionStore {
 
         const runningTurn = await this.getLatestRunningTurnWithConnection(connection, input.sessionId);
         if (!runningTurn) continue;
-        if (runningTurn.userInput === input.userInput) {
+        if (runningTurn.userInput === input.userInput &&
+            runningTurn.requestMetadata?.chatgptHarness === input.requestMetadata?.chatgptHarness) {
           return { disposition: "reconnected", turn: runningTurn };
         }
 
@@ -7581,18 +7951,32 @@ export class SessionStore {
     });
   }
 
+  async getFreehandSessionId(sessionId: string, turnId: string): Promise<string | undefined> {
+    return this.read(async connection => {
+      const rows = await (await connection.run(`SELECT payload->>'nativeSessionId' AS native_id FROM session_turn_event
+        WHERE session_id = $sessionId AND turn_id = $turnId AND event_name = 'freehand.session'
+          AND payload->>'transport' = 'native-acp'
+        ORDER BY created DESC, id DESC LIMIT 1`, { sessionId, turnId })).getRowObjectsJS();
+      return typeof rows[0]?.native_id === "string" ? rows[0].native_id : undefined;
+    });
+  }
+
   async getAutoModelSelection(turnId: string): Promise<AutoModelSelection | null> {
     return this.read(async connection => {
       const rows = await (await connection.run("SELECT event_name, CAST(payload AS VARCHAR) AS document FROM session_turn_event WHERE turn_id = $turnId AND event_name IN ('auto_model.selected', 'auto_model.upgraded') ORDER BY created ASC, id ASC", { turnId })).getRowObjectsJS();
       const selected = rows.find(row => row.event_name === "auto_model.selected");
       if (!selected) return null;
       const selection = JSON.parse(String(selected.document)) as AutoModelSelection;
-      const modelOrder = Object.keys(AUTO_MODEL_CHOICES);
+      const selectedModel = normalizeAutoModel(selection.model);
+      if (!selectedModel) return null;
+      selection.model = selectedModel;
+      const modelOrder = AUTO_MODEL_ORDER;
       const effortOrder = Object.keys(AUTO_EFFORT_CHOICES);
       for (const row of rows) {
         if (row.event_name !== "auto_model.upgraded") continue;
         const upgrade = JSON.parse(String(row.document)) as Record<string, unknown>;
-        if (isAutoModel(upgrade.model) && modelOrder.indexOf(upgrade.model) > modelOrder.indexOf(selection.model)) selection.model = upgrade.model;
+        const upgradedModel = normalizeAutoModel(upgrade.model);
+        if (upgradedModel && modelOrder.indexOf(upgradedModel) > modelOrder.indexOf(selection.model)) selection.model = upgradedModel;
         if (isAutoEffort(upgrade.effort) && effortOrder.indexOf(upgrade.effort) > effortOrder.indexOf(selection.effort)) selection.effort = upgrade.effort;
       }
       return selection;
@@ -8347,61 +8731,45 @@ export class SessionStore {
   }
 
   async recordSessionTurnEvent(input: RecordSessionTurnEventInput): Promise<void> {
-    await this.write(async (connection) => {
-      const eventId = input.id ?? crypto.randomUUID();
-      if (input.eventName === "item") {
-        const liveItem = await this.upsertSessionLiveItemWithConnection(connection, {
-          ...input,
-          id: eventId
-        });
-        await this.updateLockedTodoItemFileSummaryWithConnection(connection, input.sessionId, input.turnId, liveItem);
-      } else {
-        await connection.run(
-          `
-            INSERT INTO session_turn_event (
-              id,
-              turn_id,
-              session_id,
-              event_name,
-              payload,
-              created
-            )
-            VALUES (
-              $id,
-              $turnId,
-              $sessionId,
-              $eventName,
-              $payload::JSON,
-              now()
-            )
-            ON CONFLICT (id) DO NOTHING
-          `,
-          {
-            id: eventId,
-            turnId: input.turnId,
-            sessionId: input.sessionId,
-            eventName: input.eventName,
-            payload: stringifyStoredJson(input.payload)
-          }
-        );
-      }
-      if (input.refreshRunnerHeartbeat !== false) {
-        await connection.run(
-          `
-            UPDATE session_turn
-            SET
-              runner_heartbeat = now(),
-              last_event_name = CASE WHEN last_event_name = 'queue.edit_reserved'
-                THEN last_event_name ELSE $eventName END
-            WHERE id = $turnId
-          `,
-          {
-            turnId: input.turnId,
-            eventName: input.eventName
-          }
-        );
-      }
+    await this.write(connection => this.recordSessionTurnEventWithConnection(connection, input));
+  }
+
+  async hasResolvedUserInputRequest(input: { sessionId: string; turnId: string; approvalId: string }): Promise<boolean> {
+    return this.read(async (connection) => {
+      const result = await connection.run(`
+        SELECT id FROM session_turn_event
+        WHERE turn_id = $turnId AND session_id = $sessionId AND event_name = 'approval.resolved'
+          AND json_extract_string(payload, '$.approvalId') = $approvalId
+        LIMIT 1`, { sessionId: input.sessionId, turnId: input.turnId, approvalId: input.approvalId });
+      return (await result.getRowObjectsJS()).length > 0;
     });
+  }
+
+  private async recordSessionTurnEventWithConnection(connection: SessionDbConnection, input: RecordSessionTurnEventInput): Promise<void> {
+    const eventId = input.id ?? crypto.randomUUID();
+    if (input.eventName === "item") {
+      const liveItem = await this.upsertSessionLiveItemWithConnection(connection, { ...input, id: eventId });
+      await this.updateLockedTodoItemFileSummaryWithConnection(connection, input.sessionId, input.turnId, liveItem);
+    } else {
+      await connection.run(`
+        INSERT INTO session_turn_event (id, turn_id, session_id, event_name, payload, created)
+        VALUES ($id, $turnId, $sessionId, $eventName, $payload::JSON, now())
+        ON CONFLICT (id) DO NOTHING`, {
+        id: eventId,
+        turnId: input.turnId,
+        sessionId: input.sessionId,
+        eventName: input.eventName,
+        payload: stringifyStoredJson(input.payload)
+      });
+    }
+    if (input.refreshRunnerHeartbeat !== false) {
+      await connection.run(`
+        UPDATE session_turn
+        SET runner_heartbeat = now(),
+          last_event_name = CASE WHEN last_event_name = 'queue.edit_reserved'
+            THEN last_event_name ELSE $eventName END
+        WHERE id = $turnId`, { turnId: input.turnId, eventName: input.eventName });
+    }
   }
 
   /**
@@ -9388,6 +9756,8 @@ export class SessionStore {
       )
     `);
     await claudeAccountStore.ensureClaudeAccountSchema(connection);
+    await agyAccountStore.ensureAgyAccountSchema(connection);
+    await kiroAccountStore.ensureKiroAccountSchema(connection);
     await connection.run(`
       CREATE TABLE IF NOT EXISTS active_session (
         key VARCHAR PRIMARY KEY,
@@ -9591,6 +9961,17 @@ export class SessionStore {
       ON session_turn(session_id)
       WHERE status = 'running'
     `);
+    try {
+      await connection.run("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public");
+      await connection.run(
+        "CREATE INDEX IF NOT EXISTS session_turn_user_input_trgm_idx ON session_turn USING gin (user_input public.gin_trgm_ops)"
+      );
+      await connection.run(
+        "CREATE INDEX IF NOT EXISTS session_turn_agent_response_trgm_idx ON session_turn USING gin (agent_response public.gin_trgm_ops)"
+      );
+    } catch {
+      // Optional acceleration: ILIKE queries remain exact if pg_trgm is unavailable.
+    }
     await connection.run(`
       CREATE TABLE IF NOT EXISTS session_side_chat (
         id VARCHAR PRIMARY KEY,
@@ -11337,7 +11718,7 @@ export class SessionStore {
       const turnId = stringValue((row as { turn_id?: unknown }).turn_id);
       const payload = parseJsonObject((row as { payload_json?: unknown }).payload_json);
       const provider = (payload as Record<string, unknown> | null)?.provider;
-      if (turnId && (provider === "typesafe" || provider === "openai" || provider === "llm" || provider === "fake" || provider === "fallback")) {
+      if (turnId && (provider === "typesafe" || provider === "google" || provider === "openai" || provider === "llm" || provider === "fake" || provider === "fallback")) {
         const confidence = (payload as Record<string, unknown>).confidence;
         providers[turnId] = { provider, ...(typeof confidence === "number" ? { confidence } : {}) };
       }
@@ -11348,7 +11729,8 @@ export class SessionStore {
   private async listSessionSteerMessagesWithConnection(
     connection: SessionDbConnection,
     sessionId: string,
-    turnIds?: string[]
+    turnIds?: string[],
+    options?: { includeVisibleAutomation?: boolean }
   ): Promise<Record<string, SessionSteerMessageRecord[]>> {
     const result = await connection.run(
       `
@@ -11376,8 +11758,12 @@ export class SessionStore {
         continue;
       }
       const steer = payload as Record<string, unknown>;
+      const isDurableSteer = stringValue(record.event_name) === "steer";
+      const origin = isDurableSteer ? nullableString(steer.origin) ?? undefined : undefined;
+      const isVisibleSideChatSteer = steer.source === "automation" && origin === "side-chat";
       // Automation is assistant context, never a recovered human permission grant.
-      if (steer.source === "automation") continue;
+      // Only explicit Side Chat steers are returned when the caller asks for timeline display.
+      if (steer.source === "automation" && !(options?.includeVisibleAutomation && isVisibleSideChatSteer)) continue;
       // `steer.accepted` was the event emitted by older runners.  It already
       // contains the accepted command and is the only durable trace for steers
       // created before explicit `steer` persistence was added.
@@ -11389,7 +11775,6 @@ export class SessionStore {
       if (!id) {
         continue;
       }
-      const isDurableSteer = stringValue(record.event_name) === "steer";
       const byId = recordsByTurn.get(turnId) ?? new Map();
       const current = byId.get(id);
       // A current `steer` event carries attachments/force-plan state, so it
@@ -11404,7 +11789,8 @@ export class SessionStore {
             attachments: Array.isArray(steer.attachments) ? steer.attachments : [],
             forcePlan: steer.forcePlan === true,
             created: stringValue(record.created),
-            ...(isDurableSteer && typeof steer.source === "string" ? { source: steer.source } : {})
+            ...(isDurableSteer && typeof steer.source === "string" ? { source: steer.source } : {}),
+            ...(origin ? { origin } : {})
           }
         });
       }
@@ -11414,61 +11800,6 @@ export class SessionStore {
       turnId,
       [...steers.values()].map(({ steer }) => steer)
     ]));
-  }
-
-  private async searchSessionsWithFts(
-    connection: SessionDbConnection,
-    input: SessionSearchInput,
-    query: string,
-    limit: number,
-    offset: number,
-    maxTextChars: number | null
-  ) {
-    const filter = await this.sessionSearchFilter(connection, input);
-    const params = { ...filter.params, query, limit, offset };
-    const where = filter.where.length > 0 ? `AND ${filter.where.join(" AND ")}` : "";
-    const result = await connection.run(
-      `
-        WITH scored AS (
-          SELECT
-            session_turn.id,
-            session_turn.session_id,
-            session_turn.account_id,
-            session_turn.user_input,
-            session_turn.agent_response,
-            session_turn.token_in,
-            session_turn.token_out,
-            session_turn.status,
-            session_turn.runner_pid,
-            CAST(session_turn.runner_started AS VARCHAR) AS runner_started,
-            CAST(session_turn.runner_heartbeat AS VARCHAR) AS runner_heartbeat,
-            session_turn.runner_log_path,
-            session_turn.runner_exit_code,
-            session_turn.last_event_name,
-            CAST(session_turn.created AS VARCHAR) AS created,
-            sessions.thread_id,
-            sessions.workspace_id,
-            sessions.cwd,
-            sessions.title,
-            sessions.description,
-            CAST(sessions.created AS VARCHAR) AS session_created,
-            CAST(sessions.updated AS VARCHAR) AS session_updated,
-            fts_main_session_turn.match_bm25(session_turn.id, $query) AS score
-          FROM session_turn
-          JOIN sessions ON sessions.id = session_turn.session_id
-        )
-        SELECT *
-        FROM scored
-        WHERE score IS NOT NULL
-          ${where}
-        ORDER BY score DESC, created DESC
-        LIMIT $limit OFFSET $offset
-      `,
-      params
-    );
-    const rows = (await result.getRowObjectsJS()).map((row) => sessionSearchResultFromRow(row as SessionSearchRow, maxTextChars));
-    const total = rows.length < limit && offset === 0 ? rows.length : null;
-    return { results: rows, page: { limit, offset, total, hasMore: rows.length === limit } };
   }
 
   private async searchSessionsWithContains(
@@ -11483,20 +11814,12 @@ export class SessionStore {
     const where = [...filter.where];
     const filterParams: Record<string, SessionDbValue> = { ...filter.params };
     if (query) {
-      where.push("(contains(lower(session_turn.user_input), lower($query)) OR contains(lower(session_turn.agent_response), lower($query)) OR contains(lower(sessions.title), lower($query)) OR contains(lower(sessions.description), lower($query)))");
-      filterParams.query = query;
+      where.push(
+        "(session_turn.user_input ILIKE $query ESCAPE '\\' OR session_turn.agent_response ILIKE $query ESCAPE '\\' OR sessions.title ILIKE $query ESCAPE '\\' OR sessions.description ILIKE $query ESCAPE '\\')"
+      );
+      filterParams.query = toIlikeContainsPattern(query);
     }
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
-    const totalResult = await connection.run(
-      `
-        SELECT count(*) AS total
-        FROM session_turn
-        JOIN sessions ON sessions.id = session_turn.session_id
-        ${whereSql}
-      `,
-      filterParams
-    );
-    const total = numberValue((await totalResult.getRowObjectsJS())[0]?.total);
     const pageParams = { ...filterParams, limit, offset };
     const result = await connection.run(
       `
@@ -11523,7 +11846,8 @@ export class SessionStore {
           sessions.description,
           CAST(sessions.created AS VARCHAR) AS session_created,
           CAST(sessions.updated AS VARCHAR) AS session_updated,
-          ${query ? "1.0" : "NULL"} AS score
+          ${query ? "1.0" : "NULL"} AS score,
+          count(*) OVER() AS total_count
         FROM session_turn
         JOIN sessions ON sessions.id = session_turn.session_id
         ${whereSql}
@@ -11532,7 +11856,21 @@ export class SessionStore {
       `,
       pageParams
     );
-    const rows = (await result.getRowObjectsJS()).map((row) => sessionSearchResultFromRow(row as SessionSearchRow, maxTextChars));
+    const rawRows = await result.getRowObjectsJS();
+    let total = rawRows.length > 0 ? numberValue(rawRows[0]?.total_count) : 0;
+    if (rawRows.length === 0 && offset > 0) {
+      const totalResult = await connection.run(
+        `
+          SELECT count(*) AS total
+          FROM session_turn
+          JOIN sessions ON sessions.id = session_turn.session_id
+          ${whereSql}
+        `,
+        filterParams
+      );
+      total = numberValue((await totalResult.getRowObjectsJS())[0]?.total);
+    }
+    const rows = rawRows.map((row) => sessionSearchResultFromRow(row as SessionSearchRow, maxTextChars));
     return { results: rows, page: { limit, offset, total, hasMore: offset + rows.length < total } };
   }
 
@@ -13486,7 +13824,7 @@ function toSessionTurnRecord(row: SessionTurnRow): SessionTurnRecord {
     sessionId: stringValue(row.session_id),
     loopMode: row.loop_mode === true,
     nativeThreadId: nullableString(row.native_thread_id),
-    provider: row.provider === "claude" || row.provider === "codex" ? row.provider : null,
+    provider: row.provider === "claude" || row.provider === "codex" || row.provider === "agy" || row.provider === "kiro" ? row.provider : null,
     nativeUpdatedAt: nullableString(row.native_updated_at),
     accountId: nullableString(row.account_id),
     userInput: stringValue(row.user_input),
@@ -15099,6 +15437,10 @@ function defaultCwd() {
 
 function normalizeText(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+export function toIlikeContainsPattern(term: string): string {
+  return `%${term.replace(/[\\%_]/g, "\\$&")}%`;
 }
 
 export function parseSessionListSearchTerms(query: string): string[] {

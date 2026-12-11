@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState, type KeyboardEvent } from "react";
 import { ChevronRight, Loader2, Users } from "lucide-react";
-import { actorProjectGroups, UNASSIGNED_ACTOR_PROJECT, type ActorProjectGroup, type ActorSummary, type ActorSummaryEntry } from "../domainActors";
+import { actorProjectGroups, showProjectGroupChat, UNASSIGNED_ACTOR_PROJECT, type ActorProjectGroup, type ActorSummary, type ActorSummaryEntry } from "../domainActors";
 import { apiJson } from "./apiClient";
 import { actorWorkloadBadge } from "./actorRoomPresentation";
 import { actorBlockers, blockerCountLabel, blockerCounts, type ActorBlockerView } from "./actorBlockerPresentation";
-import { DomainActorIdentity } from "./DomainActorIdentity";
+import { ActorAvatar } from "./ActorAvatar";
+import { BotAvatar } from "./BotAvatar";
+import { domainActorIdentity } from "./domainActorIdentity";
 import { useUnseenBlockers } from "./blockerAcknowledgement";
 import { ACTOR_ROOM_CHANGED, isAuthRequired } from "./actorRoomState";
 import "./ActorListPanel.css";
@@ -99,27 +101,52 @@ function blockerBadgeTitle(blockers: ActorBlockerView[]) {
     "Click to view blockers"].join("\n");
 }
 
+/** Split "Name · Role" into distinct primary/secondary lines so workers are easier to scan in the narrow sidebar. */
+function sidebarActorLabel(actor: { name: string }, sub: boolean): { primary: string; secondary: string; botCharacter?: string } {
+  const identity = domainActorIdentity(actor);
+  if (identity.role) {
+    return { primary: identity.name, secondary: sub ? `Sub-worker · ${identity.role}` : identity.role, botCharacter: identity.name };
+  }
+  const parts = identity.name.split(/\s*[·・]\s*/).map(part => part.trim()).filter(Boolean);
+  if (parts.length >= 2) {
+    const role = parts.slice(1).join(" · ");
+    return { primary: parts[0], secondary: sub ? `Sub-worker · ${role}` : role };
+  }
+  return { primary: identity.name, secondary: sub ? "Sub-worker" : "Worker" };
+}
+
 function ActorRow({ actor, workspaceId, sub, selected, blockers, onSelect, onOpenBlockers, onOpenSession }: {
   actor: ActorSummaryEntry; sub: boolean; selected: boolean; blockers: ActorBlockerView[]; onSelect: (id: string) => void;
   workspaceId: string; onOpenBlockers: (id: string) => void; onOpenSession: (sessionId: string) => void;
 }) {
   const badge = actorWorkloadBadge(actor.counts);
   const counts = blockerCounts(blockers);
+  const label = sidebarActorLabel(actor, sub);
+  const showOpenBadge = actor.counts.open > 0;
+  const hasVisibleBadges = showOpenBadge || !!badge.attention || !!actor.unreadConclusions || actor.running > 0;
+  const hasStatusRow = hasVisibleBadges || counts.active > 0;
   return <><div className="actor-list-entry" data-has-blocker={counts.active > 0 || undefined}>
     <button type="button" className="actor-list-row" data-actor-id={actor.id} data-sub={sub || undefined}
-    aria-current={selected ? "true" : undefined} onClick={() => onSelect(actor.id)}>
-    <DomainActorIdentity actor={actor} detail={sub ? "Sub-worker" : "Worker"} />
-    <span className="actor-list-badges">
-      <span className="actor-list-badge" data-kind="open">{badge.open}</span>
-      {badge.attention && <span className="actor-list-badge" data-kind="attention">{badge.attention}</span>}
-      {!!actor.unreadConclusions && <span className="actor-list-badge" data-kind="conclusion"
-        aria-label={`${actor.unreadConclusions} unacknowledged conclusions`} title="Open this actor's timeline to read and acknowledge">
-        Conclusions {actor.unreadConclusions}
+      data-active-work={hasStatusRow || undefined} aria-current={selected ? "true" : undefined} onClick={() => onSelect(actor.id)}>
+      <span className="domain-actor-identity actor-list-node-identity">
+        {actor.avatar ? <ActorAvatar decorative actor={{ ...actor, name: label.primary }} />
+          : <span className="actor-avatar actor-avatar-bot" aria-hidden="true"><BotAvatar seed={actor.id} character={label.botCharacter} /></span>}
+        <span className="domain-actor-identity-copy actor-list-node-copy">
+          <strong title={actor.name}>{label.primary}</strong>
+          <small title={label.secondary}>{label.secondary}</small>
+        </span>
+      </span>
+      {hasStatusRow && <span className="actor-list-badges">
+        {showOpenBadge && <span className="actor-list-badge" data-kind="open">{badge.open}</span>}
+        {badge.attention && <span className="actor-list-badge" data-kind="attention">{badge.attention}</span>}
+        {!!actor.unreadConclusions && <span className="actor-list-badge" data-kind="conclusion"
+          aria-label={`${actor.unreadConclusions} unacknowledged conclusions`} title="Open this actor's timeline to read and acknowledge">
+          Conclusions {actor.unreadConclusions}
+        </span>}
+        {actor.running > 0 && <span className="actor-list-running" role="img" aria-label={`${actor.running} running`} title={`${actor.running} running`}>
+          <Loader2 className="spin" aria-hidden="true" /><span aria-hidden="true">{actor.running}</span>
+        </span>}
       </span>}
-      {actor.running > 0 && <span className="actor-list-running" role="img" aria-label={`${actor.running} running`} title={`${actor.running} running`}>
-        <Loader2 className="spin" aria-hidden="true" /><span aria-hidden="true">{actor.running}</span>
-      </span>}
-    </span>
     </button>
     {counts.active > 0 && <button type="button" className="actor-list-badge" data-kind="blocker" data-actor-id={actor.id} data-escalated={counts.escalated > 0 || undefined}
       aria-label={`${blockerCountLabel(counts)} not yet viewed. View ${actor.name} blockers`} title={blockerBadgeTitle(blockers)} onClick={() => onOpenBlockers(actor.id)}>
@@ -198,20 +225,26 @@ export function ActorListPanel({ summary, error, authRequired, selectedActorId, 
       const roots = group.actorIds.flatMap(actorId => byId.get(actorId) ?? []);
       const running = groupRunningCount(group, actors);
       const body = `${domId(group.key)}-body`;
-      return <section key={group.key} className="actor-list-group" data-group-key={group.key} data-registered={group.registered ? undefined : "false"} aria-labelledby={`${domId(group.key)}-heading`}>
+      return <section key={group.key} className="actor-list-group" data-group-key={group.key} data-empty={!roots.length || undefined} data-registered={group.registered ? undefined : "false"} aria-labelledby={`${domId(group.key)}-heading`}>
         <h3 className="actor-list-group-heading" id={`${domId(group.key)}-heading`}>
           <button type="button" className="actor-list-group-toggle" aria-expanded={open} aria-controls={body} onClick={() => toggleGroup(group.key)}>
             <ChevronRight className="actor-list-group-chevron" aria-hidden="true" />
             <span className="actor-list-group-name" title={group.registered ? group.name : `${group.name} (no longer registered in this workspace)`}>{group.name}</span>
-            <small>{roots.length}</small>
+            <small className="actor-list-group-count" data-empty={!roots.length || undefined}>{roots.length}</small>
             <RunningBadge count={running} />
           </button>
         </h3>
         <div id={body} className="actor-list-group-body" hidden={!open}>
-          <button type="button" className="actor-list-room" aria-current={roomSelected && roomChatKey === group.key ? "true" : undefined} onClick={() => onOpenRoom(group.key)}
+          {showProjectGroupChat(group, actors) && <button type="button" className="actor-list-room" aria-current={roomSelected && roomChatKey === group.key ? "true" : undefined} onClick={() => onOpenRoom(group.key)}
             aria-label={`${group.name} group chat`}>
-            <Users aria-hidden="true" /><span>Group chat</span><small>{group.name}</small>
-          </button>
+            <span className="domain-actor-identity actor-list-node-identity">
+              <span className="actor-avatar actor-list-room-avatar" aria-hidden="true"><Users /></span>
+              <span className="domain-actor-identity-copy actor-list-node-copy">
+                <strong>Group chat</strong>
+                <small title={group.name}>{group.name}</small>
+              </span>
+            </span>
+          </button>}
           {!roots.length && <p className="actor-list-notice actor-list-group-empty">{group.projectId === null ? "Every worker has a project." : "No workers in this project."}</p>}
           {roots.length > 0 && <ul className="actor-list-tree">
             {roots.map(root => {

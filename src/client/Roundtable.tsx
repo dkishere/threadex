@@ -3,13 +3,14 @@ import { SessionHeaderTarget } from "./sessionHeaderTarget";
 import { createPortal } from "react-dom";
 import { CheckCircle2, ChevronRight, ClipboardCheck, CircleHelp, Users, Loader2, MessageSquare, Repeat, Scale, X } from "lucide-react";
 import { MODEL_OPTIONS, modelLabel, normalizeModelEffort } from "../modelCatalog";
-import { ROUNDTABLE_TASK_LABELS, newRoundtableActor, roundtableEfforts, roundtableIssueKind, roundtableRunning, roundtableStatus, type RoundtableActor, type RoundtableIssueKind, type RoundtableRound, type RoundtableConclusion, type RoundtableSummarySectionKind } from "../roundtable";
+import { ROUNDTABLE_TASK_LABELS, newRoundtableActor, roundtableEfforts, roundtableIssueKind, roundtableReviewDisplay, roundtableRunning, roundtableStatus, withRoundtableConclusion, type RoundtableActor, type RoundtableIssueKind, type RoundtableRound, type RoundtableConclusion, type RoundtableSummarySectionKind } from "../roundtable";
 import { apiJson } from "./apiClient";
 import { defaultRoundtableActors, detachRoundtableActorFromPreset, syncRoundtableDraftWithPresets, roundtableLibraryEndpoint, type RoundtableLibrary, type RoundtablePreset } from "../roundtablePresets";
 import { ActorMultiSelect } from "./ActorMultiSelect";
 import { MarkdownContent } from "./MarkdownContent";
 import { ActorAvatar } from "./ActorAvatar";
 import { RoundtableActorsPanel } from "./RoundtableActorsPanel";
+import { ReviewFindingsPanel } from "./ReviewFindingsPanel";
 import "./Roundtable.css";
 
 type Draft = { enabled: boolean; actors: RoundtableActor[] };
@@ -74,7 +75,8 @@ export function useRoundtable({ sessionId, workspaceId, gearProfiles, onChanged 
         const data = await apiJson<{ rounds: RoundtableRound[] }>(`/api/roundtable/sessions/${encodeURIComponent(sessionId!)}`, { signal: controller.signal, fresh: true });
         if (controller.signal.aborted) return;
         pending = data.rounds.some(round => roundtableRunning(round) || round.status === "queued");
-        setView({ sessionId, rounds: data.rounds });
+        // Every consumer (message list, copy text, card) reads the recovered conclusion; nothing is written back.
+        setView({ sessionId, rounds: data.rounds.map(withRoundtableConclusion) });
         const last = data.rounds.at(-1);
         if (!readDraft(key) && last) {
           const restored = { enabled: false, actors: last.answers.map(answer => answer.actor) };
@@ -177,7 +179,7 @@ export function RoundtableSettings({ controller }: { controller: RoundtableContr
         <button type="button" onClick={() => controller.setOpen(false)} aria-label="Close round table settings"><X /></button></header>
       <div className="roundtable-settings-body">
         <p>Send the topic in the composer. Actors discuss independently; the host brings their points together.</p>
-        <p className="roundtable-note">The host identifies the task first: Decision compares choices and differences; Summary brings together code review findings, research and ideas.</p>
+        <p className="roundtable-note">The host chooses a format for the task. Decisions compare options, code reviews show findings and reviewer positions, and summaries bring together research and ideas.</p>
         <p className="roundtable-note">Actors can read host context, search the web and verify ideas in a private scratch directory. They cannot implement project changes. Enable Round table for each prompt; it turns off after sending. Your actors are remembered.</p>
         {controller.error && <p role="alert">{controller.error}</p>}
         <ActorMultiSelect actors={controller.actors} presets={controller.presets} onChange={controller.setActors}
@@ -287,9 +289,18 @@ function RoundtableSynthesisCard({ round, synthesis, nextRound }: { round: Round
   const [expanded, setExpanded] = useState(false);
   const summaryCount = (kind?: RoundtableSummarySectionKind) => synthesis.template === "summary"
     ? synthesis.sections.filter(section => section.kind === kind).reduce((count, section) => count + section.items.length, 0) : 0;
-  const collapsible = synthesis.template === "summary" && synthesis.sections.some(section => section.kind === "scope" || section.items.some(item => item.title));
+  const collapsible = synthesis.template === "summary" && synthesis.sections.some(section => section.kind === "scope" || section.items.some(item => item.title && item.text));
+  let conclusionCount: string;
+  if (synthesis.template === "summary") {
+    const questionCount = summaryCount("questions");
+    conclusionCount = `${summaryCount()} points`;
+    if (questionCount) conclusionCount += ` · ${questionCount} question${questionCount === 1 ? "" : "s"}`;
+  } else if (synthesis.template === "review") {
+    const findingCount = synthesis.report.findings.length;
+    conclusionCount = `${findingCount} finding${findingCount === 1 ? "" : "s"}`;
+  } else conclusionCount = `${synthesis.issues.length} topics`;
   return <section className="roundtable-turn roundtable-synthesis" aria-label="Round table synthesis" data-status={round.status} data-template={synthesis.template ?? "decision"}>
-    <header><Users aria-hidden="true" /><strong>Round table</strong><small>{round.answers.length} actors · {synthesis.template === "summary" ? `${summaryCount()} points${summaryCount("questions") ? ` · ${summaryCount("questions")} question${summaryCount("questions") === 1 ? "" : "s"}` : ""}` : `${synthesis.issues.length} topics`}</small>
+    <header><Users aria-hidden="true" /><strong>Round table</strong><small>{round.answers.length} actors · {conclusionCount}</small>
       <span className="roundtable-template">{ROUNDTABLE_TASK_LABELS[synthesis.taskType ?? "decision"]}{synthesis.template === "summary" && synthesis.taskType !== "summary" ? " · Summary" : ""}</span>
       <RoundtableContextButton round={round} />
       {collapsible && <button type="button" className="roundtable-expand-button" aria-pressed={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "Collapse all" : "Expand all"}</button>}
@@ -298,10 +309,12 @@ function RoundtableSynthesisCard({ round, synthesis, nextRound }: { round: Round
       <MarkdownContent className="roundtable-overview">{synthesis.overview}</MarkdownContent>
       {synthesis.sections.map((section, index) => {
         const items = <ul>{section.items.map((item, itemIndex) => <li key={itemIndex} className="roundtable-summary-item">
-          {item.title ? <details className="roundtable-summary-detail" open={expanded}>
+          {item.title && item.text ? <details className="roundtable-summary-detail" open={expanded}>
             <summary><ChevronRight className="roundtable-chevron" aria-hidden="true" /><MarkdownContent className="roundtable-summary-title">{item.title}</MarkdownContent>{tags(item.actors)}</summary>
             <MarkdownContent>{item.text}</MarkdownContent>
-          </details> : <><MarkdownContent>{item.text}</MarkdownContent>{tags(item.actors)}</>}
+          </details> : item.title ? <div className="roundtable-summary-static">
+            <MarkdownContent className="roundtable-summary-title">{item.title}</MarkdownContent>{tags(item.actors)}
+          </div> : <><MarkdownContent>{item.text}</MarkdownContent>{tags(item.actors)}</>}
         </li>)}</ul>;
         return section.kind === "scope"
           ? <details key={index} className="roundtable-group roundtable-summary-group" data-kind={section.kind} aria-label={section.title} open={expanded}>
@@ -311,7 +324,9 @@ function RoundtableSynthesisCard({ round, synthesis, nextRound }: { round: Round
             <h4>{section.title}<small>{section.items.length}</small></h4>{items}
           </section>;
       })}
-    </> : SYNTHESIS_GROUPS.map(({ kind, title, Icon }) => {
+    </> : synthesis.template === "review" ? <ReviewFindingsPanel report={synthesis.report}
+      roundtable={{ issues: synthesis.issues, completedReviewers: completed.map(answer => answer.actor.name) }} />
+      : SYNTHESIS_GROUPS.map(({ kind, title, Icon }) => {
       const issues = synthesis.issues.filter(issue => roundtableIssueKind(issue, completed.length) === kind);
       return issues.length > 0 && <section key={kind} className="roundtable-group" data-kind={kind} aria-label={title}>
         <h4><Icon aria-hidden="true" />{title}<small>{issues.length}</small></h4>
@@ -328,7 +343,7 @@ function RoundtableSynthesisCard({ round, synthesis, nextRound }: { round: Round
         </li>)}</ul>
       </section>;
     })}
-    {synthesis.template !== "summary" && [
+    {(synthesis.template === undefined || synthesis.template === "decision") && [
       { kind: "questions", title: "Open questions", label: "Raised by", Icon: CircleHelp, notes: synthesis.openQuestions },
       { kind: "scope", title: "Verification scope", label: "Reported by", Icon: ClipboardCheck, notes: synthesis.scope }
     ].map(({ kind, title, label, Icon, notes }) => notes && notes.length > 0 && <section key={kind} className="roundtable-group" data-kind={kind} aria-label={title}>
@@ -342,14 +357,26 @@ function RoundtableSynthesisCard({ round, synthesis, nextRound }: { round: Round
   </section>;
 }
 
+/** A saved reply that begins like the structured JSON the host was asked for (fenced or bare). Older rounds with a
+ * plain prose conclusion never asked for it, so they get no "could not be formatted" note. */
+const HOST_JSON_START = /^(?:```(?:json)?\s*)?\{/;
+
 /** `nextRound` is offered only for the session's latest completed round. */
 export function RoundtableTurn({ round, onRetry, onSkip, nextRound }: { round: RoundtableRound; onRetry: () => void; onSkip?: (actorId: string) => Promise<void>; nextRound?: NextRound }) {
   if (round.status === "done" && round.synthesis) return <RoundtableSynthesisCard round={round} synthesis={round.synthesis} nextRound={nextRound} />;
+  const review = round.status === "done" ? roundtableReviewDisplay(round.summary) : null;
+  if (review) return <section className="roundtable-turn roundtable-synthesis" aria-label="Round table review">
+    {review.report ? <ReviewFindingsPanel report={review.report} /> : <p role="status">Code review report could not be displayed.</p>}
+    <details className="roundtable-responses"><summary>Actor responses ({round.answers.length})</summary><RoundtableAnswers round={round} /></details>
+    <NextRoundButton nextRound={nextRound} />
+  </section>;
   const working = roundtableRunning(round);
   return <section className="roundtable-turn" aria-label="Round table progress" data-status={round.status}>
     <header>{working ? <Loader2 className="spin" aria-hidden="true" /> : <Users aria-hidden="true" />}<strong>Round table</strong><span role="status">{roundtableStatus(round)}</span>{round.status === "done" && <RoundtableContextButton round={round} />}</header>
     <ol className="roundtable-stages"><li data-active={round.status === "context"}>Preparing context</li><li data-active={round.status === "actors"}>Actors thinking</li><li data-active={round.status === "host"}>Concluding</li></ol>
     <RoundtableAnswers round={round} onSkip={onSkip} />
+    {round.status === "done" && round.answers.filter(answer => answer.status === "done").length > 1 && HOST_JSON_START.test(round.summary.trim()) && <p className="roundtable-note" role="status">
+      The host's conclusion could not be formatted, so its raw response is shown below.</p>}
     {round.error && <p className="roundtable-error" role="alert">{round.error}</p>}
     {["error", "stopped"].includes(round.status) && <button type="button" onClick={onRetry}>Retry unfinished work</button>}
     {round.status === "done" && <NextRoundButton nextRound={nextRound} />}

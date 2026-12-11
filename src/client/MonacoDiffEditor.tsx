@@ -20,6 +20,7 @@ type MonacoTextEditorProps = {
   value: string;
   filePath: string;
   line?: number;
+  endLine?: number;
 };
 
 type DiffSide = "original" | "modified";
@@ -92,7 +93,7 @@ export function MonacoDiffEditor({
 
     setLoadError(false);
     setReady(false);
-    void Promise.all([import("monaco-editor/esm/vs/editor/editor.api.js"), loadLanguage(language)])
+    void Promise.all([import("monaco-editor/esm/vs/editor/editor.api.js"), loadLanguage(language), document.fonts.load('12px "OpenMono Nerd"').catch(() => [])])
       .then(([monaco]) => {
         if (disposed) {
           return;
@@ -128,7 +129,7 @@ export function MonacoDiffEditor({
           smoothScrolling: true,
           fontSize: 12,
           lineHeight: 20,
-          fontFamily: '"SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace',
+          fontFamily: '"OpenMono Nerd", "SFMono-Regular", Consolas, monospace',
           wordWrap: "off",
           diffWordWrap: "off",
           renderWhitespace: "selection",
@@ -204,7 +205,21 @@ export function MonacoDiffEditor({
   }, [after, before, filePath, language]);
 
   if (loadError) {
-    return <div className="file-diff-state">Monaco Editor could not be loaded.</div>;
+    return (
+      <div className="file-diff-text-fallback">
+        <p role="status">The diff editor could not load. Showing plain text.</p>
+        <div className="file-diff-text-columns">
+          <section aria-label="Before">
+            <strong>Before</strong>
+            <pre>{before}</pre>
+          </section>
+          <section aria-label="After">
+            <strong>After</strong>
+            <pre>{after}</pre>
+          </section>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -215,7 +230,7 @@ export function MonacoDiffEditor({
   );
 }
 
-export function MonacoTextEditor({ value, filePath, line }: MonacoTextEditorProps) {
+export function MonacoTextEditor({ value, filePath, line, endLine }: MonacoTextEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [loadError, setLoadError] = useState(false);
   const [ready, setReady] = useState(false);
@@ -233,7 +248,7 @@ export function MonacoTextEditor({ value, filePath, line }: MonacoTextEditorProp
 
     setLoadError(false);
     setReady(false);
-    void Promise.all([import("monaco-editor/esm/vs/editor/editor.api.js"), loadLanguage(language)])
+    void Promise.all([import("monaco-editor/esm/vs/editor/editor.api.js"), loadLanguage(language), document.fonts.load('12px "OpenMono Nerd"').catch(() => [])])
       .then(([monaco]) => {
         if (disposed) {
           return;
@@ -260,7 +275,7 @@ export function MonacoTextEditor({ value, filePath, line }: MonacoTextEditorProp
           smoothScrolling: true,
           fontSize: 12,
           lineHeight: 20,
-          fontFamily: '"SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace',
+          fontFamily: '"OpenMono Nerd", "SFMono-Regular", Consolas, monospace',
           wordWrap: "off",
           renderWhitespace: "selection",
           stickyScroll: { enabled: false },
@@ -280,8 +295,14 @@ export function MonacoTextEditor({ value, filePath, line }: MonacoTextEditorProp
         codeEditor.onDidDispose(() => selectionListener.dispose());
         if (line) {
           const lineNumber = Math.min(Math.max(1, line), model.getLineCount());
+          if (endLine && line <= model.getLineCount()) {
+            editor.createDecorationsCollection([{
+              range: new monaco.Range(lineNumber, 1, Math.min(endLine, model.getLineCount()), 1),
+              options: { isWholeLine: true, className: "review-cited-line" }
+            }]);
+          }
           editor.setPosition({ lineNumber, column: 1 });
-          editor.revealLineInCenterIfOutsideViewport(lineNumber);
+          editor.revealLineInCenter(lineNumber, monaco.editor.ScrollType.Immediate);
         }
         setReady(true);
       })
@@ -296,7 +317,7 @@ export function MonacoTextEditor({ value, filePath, line }: MonacoTextEditorProp
       editor?.dispose();
       model?.dispose();
     };
-  }, [filePath, language, line, value]);
+  }, [endLine, filePath, language, line, value]);
 
   if (loadError) {
     return <div className="file-diff-state">Monaco Editor could not be loaded.</div>;

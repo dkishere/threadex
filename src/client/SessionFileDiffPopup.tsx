@@ -1,6 +1,8 @@
 import { Copy, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { MonacoDiffEditor } from "./MonacoDiffEditor";
+import { MarkdownContent } from "./MarkdownContent";
+import { isMarkdownFilePath } from "./markdownUrls";
 
 export type SessionFileDiffSource = {
   path: string;
@@ -88,7 +90,10 @@ export function SessionFileDiffPopup({
   const [change, setChange] = useState<SessionFileDiffChange>(file);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [markdownView, setMarkdownView] = useState<"code" | "rendered">("code");
   const textPair = useMemo(() => buildDiffTextPair(change), [change]);
+
+  useEffect(() => setMarkdownView("code"), [file.path, sessionId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -149,16 +154,29 @@ export function SessionFileDiffPopup({
               </div>
             </div>
           </div>
+          <div className="file-diff-actions">
+          {isMarkdownFilePath(change.path) && status === "ready" && textPair && (
+            <div className="file-diff-view-toggle" role="group" aria-label="Markdown view">
+              <button type="button" aria-pressed={markdownView === "code"} onClick={() => setMarkdownView("code")}>Code</button>
+              <button type="button" aria-pressed={markdownView === "rendered"} onClick={() => setMarkdownView("rendered")}>Rendered</button>
+            </div>
+          )}
           <button className="icon-button" type="button" onClick={onClose} aria-label="Close diff">
             <X aria-hidden="true" />
           </button>
+          </div>
         </header>
         {status === "loading" ? (
           <div className="file-diff-state">Loading diff…</div>
         ) : status === "error" ? (
           <div className="file-diff-state">Could not load this file’s diff.</div>
         ) : textPair ? (
-          <MonacoDiffEditor before={textPair.before} after={textPair.after} filePath={change.path} />
+          isMarkdownFilePath(change.path) && markdownView === "rendered" ? (
+            <div className="file-diff-rendered-columns">
+              <section aria-label="Before"><strong>Before</strong><MarkdownContent sourcePath={change.path}>{textPair.before}</MarkdownContent></section>
+              <section aria-label="After"><strong>After</strong><MarkdownContent sourcePath={change.path}>{textPair.after}</MarkdownContent></section>
+            </div>
+          ) : <MonacoDiffEditor before={textPair.before} after={textPair.after} filePath={change.path} />
         ) : (
           <div className="file-diff-state">No comparable text was recorded for this file change.</div>
         )}

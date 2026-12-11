@@ -372,10 +372,9 @@ HTTP. Use `help <command>` for schemas.
 
 Every ordinary task turn, with or without an actor binding, can use
 `actor_list`, `actor_read_memory` and `actor_create_root`. Its own workspace's
-roster and actor memory are always readable. Another workspace is reachable
-with `workspaceId` (or `allWorkspaces` on `actor_list`) only when one of the
-user's own messages in this task names that workspace, or for reads, that
-actor; creating a root there requires the workspace itself to be named. Tree
+roster and actor memory are always readable. Any other workspace is reachable
+with `workspaceId` (or `allWorkspaces` on `actor_list`); the user does not need
+to name it. Tree
 management, steering, handoff and assignment still require a system-owned actor
 binding.
 

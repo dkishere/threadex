@@ -286,6 +286,9 @@ const AGENT_ONLY_STEER_SOURCES = new Set(["intent-approval", "automation"]);
 const INTENT_DECISION_STEER_PREFIX = "Threadex user intent decision ";
 
 export function isAgentOnlySteerMessage(steer) {
+    if (steer.source === "automation" && steer.origin === "side-chat") {
+        return false;
+    }
     return AGENT_ONLY_STEER_SOURCES.has(steer.source)
         || (typeof steer.content === "string" && steer.content.startsWith(INTENT_DECISION_STEER_PREFIX));
 }
@@ -314,7 +317,8 @@ export function snapshotSteerMessages(value, turnId) {
                 turnId,
                 createdAt: typeof steer.created === "string" ? steer.created : undefined,
                 attachments: Array.isArray(steer.attachments) ? steer.attachments : undefined,
-                forcePlan: steer.forcePlan === true
+                forcePlan: steer.forcePlan === true,
+                ...(typeof steer.origin === "string" && steer.origin ? { origin: steer.origin } : {})
             }];
     });
 }

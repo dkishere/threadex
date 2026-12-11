@@ -1,10 +1,11 @@
+import type { ModelProvider } from "../modelCatalog";
 import { pendingInLimitWaitScope, type LimitWaitScope } from "./pendingTurnRouting";
 
 type LimitWaitTurn = {
   turnId: string;
   sessionId: string;
   workspaceId: string;
-  provider: "codex" | "claude";
+  provider: ModelProvider;
   rateLimited: boolean;
 };
 

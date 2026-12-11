@@ -5,9 +5,11 @@ import type { CollaborationGroup, CollaborationMember, CollaborationMessage, Col
 import { isActorCoordinationGroup, isCollaborationMemberEnded } from "../collaboration";
 import type { SessionStore, SessionTurnRecord } from "./sessionStore";
 import type { UploadedAttachment } from "./attachmentUploads";
-import { MODEL_OPTIONS, DEFAULT_MODEL, isClaudeModel } from "../modelCatalog";
+import { MODEL_OPTIONS, DEFAULT_MODEL, automaticTaskEffort, isAgyModel, isClaudeModel, isKiroModel, normalizeModelId, normalizeTaskWorkloadKind } from "../modelCatalog";
 import { changedFilePaths } from "./changedFilePaths";
 import { isClaudeThreadId } from "./claudeEvents";
+import { isAgyThreadId } from "./agyEvents";
+import { isKiroThreadId } from "./kiroEvents";
 import { buildSessionRecoveryContext } from "./sessionRecovery";
 
 // One source for discoverable guidance and automatic runner instructions. Fail
@@ -166,10 +168,13 @@ export class CollaborationService {
     if (body.turnId && !target) throw new Error("The selected source turn does not belong to this session.");
     if (target && target.status !== "done") throw new Error("Choose a completed source turn. A running turn has no stable boundary to fork; pick an earlier completed turn.");
     const spawnTurnId = body.origin === "agent" && typeof body.spawnTurnId === "string" ? body.spawnTurnId : undefined;
-    if (spawnTurnId && !sourceTurns.some(t => t.id === spawnTurnId)) throw new Error("The spawning turn does not belong to this session.");
+    const spawnTurn = spawnTurnId ? sourceTurns.find(t => t.id === spawnTurnId) : undefined;
+    if (spawnTurnId && !spawnTurn) throw new Error("The spawning turn does not belong to this session.");
+    const workloadKind = normalizeTaskWorkloadKind(body.workloadKind);
+    if (body.workloadKind !== undefined && !workloadKind) throw new Error("Invalid workload kind.");
     const childSessionId = `tx_${stableId(group.id, requestId)}`;
     const requestFingerprint = stableId(JSON.stringify({ task, source: source.id, turnId: body.turnId ?? null,
-      model: body.model ?? null, effort: body.modelReasoningEffort ?? null, fastMode: body.fastMode === true,
+      model: body.model ?? null, effort: body.modelReasoningEffort ?? null, ...(workloadKind ? { workloadKind } : {}), fastMode: body.fastMode === true,
       approvalPolicy: body.approvalPolicy ?? null,
       attachments: body.attachments ?? [], skills: body.skills ?? [] }));
     const existing = group.members.find(m => m.sessionId === childSessionId);
@@ -180,14 +185,22 @@ export class CollaborationService {
       return existing;
     }
     const preferences = await this.store.getSessionModelPreferences(source.id);
-    const model = typeof body.model === "string" ? required(body.model, "model") : preferences.selectedModel === "auto" ? DEFAULT_MODEL : preferences.selectedModel;
-    if (!MODEL_OPTIONS.includes(model)) throw new Error("Unsupported Concurrent model.");
+    const rawModel = typeof body.model === "string" ? required(body.model, "model") : preferences.selectedModel === "auto" ? DEFAULT_MODEL : preferences.selectedModel;
+    const model = normalizeModelId(rawModel);
+    if (!MODEL_OPTIONS.includes(model)) throw new Error(`Unsupported Concurrent model "${rawModel}". Run session-inspector help concurrent_spawn for supported model IDs.`);
     // Codex thread/fork is the only native fork. Claude sources, Claude workers and
     // turns without a native link (roundtables, unsynchronized turns) start a fresh
     // worker thread seeded with the source transcript up to the selected turn.
-    const nativeFork = target && source.threadId && !isClaudeThreadId(source.threadId) && !isClaudeModel(model)
+    const nativeFork = target && source.threadId && !isClaudeThreadId(source.threadId) && !isAgyThreadId(source.threadId)
+      && !isKiroThreadId(source.threadId) && !isClaudeModel(model) && !isAgyModel(model) && !isKiroModel(model)
       ? await this.store.collaborationNativeTurn(source.id, target.id, source.threadId) : null;
-    const effort = typeof body.modelReasoningEffort === "string" ? body.modelReasoningEffort : preferences.selectedEffort;
+    let effort = typeof body.modelReasoningEffort === "string" ? body.modelReasoningEffort : preferences.selectedEffort;
+    if (spawnTurn && body.modelReasoningEffort === undefined) {
+      const managed = spawnTurn.requestMetadata?.managedMode === true || spawnTurn.requestMetadata?.managedModeForced === "actor-tier";
+      if (managed || workloadKind) {
+        effort = automaticTaskEffort(model, workloadKind);
+      }
+    }
     if (!["minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(effort)) throw new Error("Invalid reasoning effort.");
     const approvalPolicy = typeof body.approvalPolicy === "string" ? body.approvalPolicy : await this.store.resolveApprovalPolicy(source.id);
     const attachments = Array.isArray(body.attachments) ? this.saveAttachments(stableId(childSessionId, requestFingerprint), body.attachments) : [];

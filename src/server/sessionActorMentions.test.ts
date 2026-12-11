@@ -285,7 +285,8 @@ test("a single @mention the actor declines reports it and runs nothing", async (
   await h.create("a"); await h.create("b");
   const round = await h.service.submit({ workspaceId: "ws", requestId: "declined", userPrompt: "@a fix it", namedActorIds: ["a"], sessionTarget: target }, binding);
   assert.equal(round.status, "no_claims");
-  assert.match(round.error ?? "", /@Name a did not take this prompt; nothing ran in this session and no other actor was added/);
+  assert.match(round.error ?? "", /@Name a did not take this prompt; nothing ran in this session and no other actor was added\. Reason: This is not my role\./);
+  assert.doesNotMatch(round.error ?? "", /See the replies for the reason/);
   assert.deepEqual(h.speakers, ["a"]);
   assert.equal(h.starts.length, 0);
   assert.deepEqual(sessionMentionResult(await h.service.getRoom("ws"), round, "tx_user").turnIds, []);
@@ -316,10 +317,11 @@ test("multiple @mentions split only among the mentioned actors and report unclai
 });
 
 test("multiple @mentions where nobody claims stay unpicked instead of picking other actors", async () => {
-  const h = harness(async () => ({ text: "Not mine.", claim: false, intent: "work", inRole: false }));
+  const h = harness(async ({ actor }) => ({ text: `${actor.id} cannot take this.`, claim: false, intent: "work", inRole: false }));
   await h.create("a"); await h.create("b"); await h.create("bystander");
   const round = await h.service.submit({ workspaceId: "ws", requestId: "none", userPrompt: "@a @b do it", namedActorIds: ["a", "b"], sessionTarget: target }, binding);
   assert.equal(round.status, "no_claims");
+  assert.match(round.error ?? "", /@Name a, @Name b did not take this prompt; nothing ran in this session and no other actor was added\. Reasons: @Name a: a cannot take this\.; @Name b: b cannot take this\./);
   assert.deepEqual([...h.speakers].sort(), ["a", "b"]);
   assert.ok(!h.purposes.includes("sh_pick"));
   assert.equal(h.starts.length, 0);
@@ -384,4 +386,39 @@ test("mention work cannot be continued through an actor chat task reference", as
   const work = (await h.service.getRoom("ws")).workItems[0];
   await assert.rejects(h.service.submit({ workspaceId: "ws", requestId: "ref", userPrompt: "more", namedActorIds: ["a"], taskReference: work.id }),
     /ran as an @mention in an ordinary session/);
+});
+
+test("AGY multiple @mentions in an ordinary session run secondary assignments as separate sessions, not hosted native children", async () => {
+  const h = harness(async ({ actor }) => ({ text: "Part", claim: true, claimKind: "partial", claimScope: `${actor.id} part`, preparedPrompt: `Do ${actor.id}` }),
+    async () => ({
+      requirements: [{ id: "r1", messageIndex: 0, start: 0, end: 10, description: "API" }, { id: "r2", messageIndex: 0, start: 10, end: 20, description: "UI" }],
+      assignments: [{ id: "A", actorId: "a", requirementIds: ["r1"], brief: "API", dependsOn: [] }, { id: "B", actorId: "b", requirementIds: ["r2"], brief: "UI", dependsOn: [] }],
+      review: { overlaps: [], conflicts: [], uncovered: [] }, integrationAssignmentId: "A" }));
+  await h.create("a", ["web"], { model: MODEL_CATALOG.gemini4Neon.id, allowedModels: [MODEL_CATALOG.gemini4Neon.id] });
+  await h.create("b", ["web"], { model: MODEL_CATALOG.gemini4Neon.id, allowedModels: [MODEL_CATALOG.gemini4Neon.id] });
+  const agyTarget = { sessionId: "tx_agy_user", projectId: "web", model: MODEL_CATALOG.gemini4Neon.id };
+  const round = await h.service.submit({ workspaceId: "ws", requestId: "agy-multi", userPrompt: "@a @b API and UI fix", namedActorIds: ["a", "b"], sessionTarget: agyTarget }, binding);
+  assert.equal(round.status, "awaiting_pickup", round.error ?? "");
+  const room = await h.service.getRoom("ws");
+  const host = room.workItems.find(work => work.roundId === round.id && work.allocationId === "A")!;
+  const other = room.workItems.find(work => work.roundId === round.id && work.allocationId === "B")!;
+  assert.equal(host.taskSessionId, "tx_agy_user");
+  assert.equal(other.hostWorkItemId, undefined, "AGY secondary assignment must not become a hosted native sub-agent");
+  assert.equal(other.nativeAgent, undefined);
+  assert.notEqual(other.taskSessionId, "tx_agy_user", "AGY secondary assignment runs in its own Threadex session");
+});
+
+test("AGY actor task sessions refuse hosted @mentions with a clear session-mode hint", async () => {
+  const h = harness();
+  await h.create("a", ["web"], { model: MODEL_CATALOG.gemini4Neon.id, allowedModels: [MODEL_CATALOG.gemini4Neon.id] });
+  await h.create("b", ["web"], { model: MODEL_CATALOG.gemini4Neon.id, allowedModels: [MODEL_CATALOG.gemini4Neon.id] });
+  await h.service.submit({ workspaceId: "ws", requestId: "agy-group", userPrompt: "Fix it", namedActorIds: ["a"],
+    responseProfile: { model: MODEL_CATALOG.gemini4Neon.id, effort: "medium" } }, binding);
+  const bound = (await h.service.getRoom("ws")).workItems[0];
+  const scope = resolveSessionMentionScope({ session: { id: bound.taskSessionId, workspaceId: "ws", cwd: "/repo" }, projects,
+    room: await h.service.getRoom("ws"), model: MODEL_CATALOG.gemini4Neon.id });
+  rejects(() => sessionMentionRequest(scope, body(["b"], { requestId: "agy-in-task", message: "@b check it" })), 400, "mention_invalid");
+  await assert.rejects(h.service.submit({ workspaceId: "ws", requestId: "agy-in-task-direct", userPrompt: "@b check it", namedActorIds: ["b"],
+    sessionTarget: { sessionId: bound.taskSessionId, projectId: "web", model: MODEL_CATALOG.gemini4Neon.id, hostWorkItemId: bound.id } }, binding),
+    /Antigravity does not support @mentioning other actors as native sub-agents/);
 });

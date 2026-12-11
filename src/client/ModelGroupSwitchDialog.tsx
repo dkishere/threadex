@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import "./ModelGroupSwitchDialog.css";
 import { modelLabel, modelProvider, type ModelProvider } from "../modelCatalog";
 
-const GROUP_LABEL: Record<ModelProvider, string> = { claude: "Claude Code", codex: "Codex" };
+const GROUP_LABEL: Record<ModelProvider, string> = { claude: "Claude Code", codex: "Codex", agy: "Antigravity", kiro: "Kiro" };
 export const modelGroupLabel = (model: string) => GROUP_LABEL[modelProvider(model)];
 
 /** Native modal dialog: Esc cancels, focus moves in on open and returns to the previously focused control on close. */

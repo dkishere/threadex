@@ -23,13 +23,15 @@ export function UnconfirmedPrompts({ sessionId, storedTurnIds, busy, running, on
         };
     }, []);
     const entries = unconfirmedPrompts(sessionId, storedTurnIds);
-    if (!entries.length || isSubmissionSending(sessionId)) return null;
+    if (!entries.length) return null;
+    const checkingDelivery = isSubmissionSending(sessionId);
+    const checkingDeliveryReason = checkingDelivery ? "Checking whether the prompt was delivered." : undefined;
     return <section className="unconfirmed-prompts" aria-label="Unconfirmed prompts">
         <header className="unconfirmed-prompts-header">
             <AlertCircle aria-hidden="true" />
             <div>
                 <strong>Delivery not confirmed <span className="unconfirmed-prompts-count">{entries.length}</span></strong>
-                <p>Saved in this browser. {running ? "Retry to queue after the current turn." : "Retry to send, or cancel to discard."}</p>
+                <p>Saved in this browser. {checkingDeliveryReason ?? (running ? "Retry to queue after the current turn." : "Retry to send, or cancel to discard.")}</p>
             </div>
         </header>
         <ul className="unconfirmed-prompts-list">
@@ -38,13 +40,13 @@ export function UnconfirmedPrompts({ sessionId, storedTurnIds, busy, running, on
             {entry.attachments.length > 0 && <small className="unconfirmed-prompt-attachments"><Paperclip aria-hidden="true" />{entry.attachments.length} {entry.attachments.length === 1 ? "attachment" : "attachments"} saved</small>}
             {entry.lastError && <p className="unconfirmed-prompt-error" role="alert">{entry.lastError}</p>}
             <div className="unconfirmed-prompt-actions">
-            <button className="unconfirmed-prompt-retry" type="button" disabled={busy} title={busy ? "Wait for the current submission or edit to finish" : running ? "Queue this saved prompt after the current turn" : "Send this saved prompt"} onClick={async () => {
+            <button className="unconfirmed-prompt-retry" type="button" disabled={checkingDelivery || busy} title={checkingDeliveryReason ?? (busy ? "Wait for the current submission or edit to finish" : running ? "Queue this saved prompt after the current turn" : "Send this saved prompt")} onClick={async () => {
                 if (isSubmissionSending(sessionId)) return;
                 setError("");
                 try { await onRetry(entry); }
                 catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
             }}><RotateCcw aria-hidden="true" />Retry saved prompt</button>
-            <button className="unconfirmed-prompt-cancel" type="button" title="Discard this browser's saved copy" onClick={() => {
+            <button className="unconfirmed-prompt-cancel" type="button" disabled={checkingDelivery} title={checkingDeliveryReason ?? "Discard this browser's saved copy"} onClick={() => {
                 setError(removePendingSubmission(entry.id) ? "" : "Could not cancel the saved prompt. Browser storage is unavailable; try again.");
             }}><X aria-hidden="true" />Cancel</button>
             </div>

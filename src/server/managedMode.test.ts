@@ -58,6 +58,25 @@ test("Claude recommendations stay within provider and model ceiling", () => {
   assert.doesNotMatch(fablePrompt, /No model ranking is available|gpt-/);
 });
 
+test("Antigravity recommendations use AGY Model tiers, reactive wakeup, and exclude Codex/swarm assumptions", () => {
+  assert.deepEqual(managedModelSuggestions(M.gemini4Hydrogen.id).map(c => c.model), ["flash_lite", "inherit"]);
+  assert.deepEqual(managedModelSuggestions(M.agyClaudeSonnet.id).map(c => c.model), ["flash_lite", "flash", "inherit"]);
+  for (const supervisor of [M.gemini4Neon.id, M.gemini4Carbon.id, M.agyClaudeOpus.id]) {
+    assert.deepEqual(managedModelSuggestions(supervisor).map(c => c.model), ["flash_lite", "flash", "inherit"]);
+  }
+  assert.deepEqual(managedModelSuggestions("gemini-unknown").map(c => c.model), ["inherit"]);
+
+  const prompt = resolveManagedModePrompt("Split the AGY investigation.", M.gemini4Neon.id, true);
+  assert.ok(prompt.length < 5000, "AGY instruction budget exceeded");
+  assert.match(prompt, /Provider: Antigravity\./);
+  assert.match(prompt, /invoke_subagent/);
+  assert.match(prompt, /run_workflow/);
+  assert.match(prompt, /Do not use swarm for general Managed delegation/);
+  assert.match(prompt, /reactive wakeup—there is no wait_agent tool/);
+  assert.match(prompt, /Allowed AGY Model tiers \(for invoke_subagent \/ run_workflow\):/);
+  assert.doesNotMatch(prompt, /Provider: Codex|spawn_agent|fork_turns|collaboration\.wait_agent|timeout_ms/);
+});
+
 test("planned implementation uses worker-specific guidance instead of whole-task Auto criteria", () => {
   const codex = managedModelSuggestions(M.astra.id);
   const terra = codex.find(choice => choice.model === M.terra61.id)!.guidance;
@@ -84,7 +103,9 @@ test("planned implementation uses worker-specific guidance instead of whole-task
 test("Managed routing avoids inherited model and effort while preserving native capability fallback", () => {
   const codex = resolveManagedModePrompt("Implement the reviewed validation rules and regression cases.", M.astra.id, true);
   assert.match(codex, /remaining assignment complexity/);
-  assert.match(codex, /low for mechanical work, medium for settled implementation/);
+  assert.match(codex, /Effort: follow the chosen model's levels/);
+  assert.match(codex, /gpt-6\.1-terra: .*Effort low \/ xhigh \/ max/);
+  assert.match(codex, /gpt-6\.1-sol: .*low \/ high \/ xhigh/);
   assert.match(codex, /Explicitly set model and reasoning_effort only when supported/);
   assert.match(codex, /fork_turns="none" with a self-contained brief/);
   assert.match(codex, /If unavailable, children inherit the supervisor model/);
@@ -92,8 +113,9 @@ test("Managed routing avoids inherited model and effort while preserving native 
   assert.match(codex, /never exceed the supervisor ceiling/);
 
   const claude = resolveManagedModePrompt("Implement the reviewed plan.", M.claudeOpus.id, true);
-  assert.match(claude, /low for mechanical work, medium for settled implementation/);
-  assert.match(claude, /Exception-tier assignments require an unresolved problem or observed failure/);
+  assert.match(claude, /claude-haiku-5-5: .*low \/ xhigh \/ xhigh/);
+  assert.match(claude, /claude-opus-5-5: .*low \/ high \/ xhigh/);
+  assert.match(claude, /An exception tier requires an unresolved problem or observed failure/);
   assert.match(claude, /native Agent tool's supported model and effort selection/);
   assert.doesNotMatch(claude, /Before a top-tier spawn|fork_turns|reasoning_effort|gpt-6/);
 });

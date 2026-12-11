@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { intentDecision, intentRequest } from "../intentApproval";
-import { IntentApprovals } from "./intentApprovals";
+import {
+  FULL_ACCESS_AUTO_APPROVE_CONSTRAINTS,
+  IntentApprovals,
+  shouldAutoApproveIntentApprovalForTurn
+} from "./intentApprovals";
 
 const proposal = { title: "Deploy staging", scope: "project A, version abc, staging", actions: ["Build abc", "Deploy abc"], exclusions: "Production, deletion and paid resources", consequences: "Brief staging downtime" };
 const approved = { outcome: "approved" as const, actions: ["Deploy abc"], constraints: "After 6pm only" };
-function harness(options: { deliveryError?: boolean; persistError?: string; waitMs?: number } = {}) {
+function harness(options: {
+  deliveryError?: boolean;
+  persistError?: string;
+  waitMs?: number;
+  shouldAutoApprove?: () => Promise<boolean>;
+} = {}) {
   let active = true;
   const events: { event: string; decision: unknown }[] = [], messages: string[] = [];
   const pending = new Set<string>();
@@ -20,7 +29,8 @@ function harness(options: { deliveryError?: boolean; persistError?: string; wait
       assert.equal(events.at(-1)?.event, "approval.decision");
       if (options.deliveryError) throw new Error("steer rejected");
       messages.push(message);
-    }
+    },
+    ...(options.shouldAutoApprove ? { shouldAutoApprove: options.shouldAutoApprove } : {})
   }, options.waitMs);
   return { service, events, messages, pending, stop: () => { active = false; } };
 }
@@ -89,4 +99,48 @@ test("concurrent decisions deliver once; interrupted callers reconnect only to i
   const expired = await h.service.result(approvalId);
   assert.equal("grantId" in expired, false);
   assert.equal((expired as any).decision, "cancel");
+});
+
+test("shouldAutoApproveIntentApprovalForTurn allows only Full access on non-read-only execution turns", () => {
+  assert.equal(shouldAutoApproveIntentApprovalForTurn({ approvalPolicy: "never", configuredSandbox: "workspace-write", executionMode: "default" }), true);
+  assert.equal(shouldAutoApproveIntentApprovalForTurn({ approvalPolicy: "never", configuredSandbox: "danger-full-access", executionMode: "goal" }), true);
+  for (const policy of ["on-request", "untrusted", "granular", undefined]) {
+    assert.equal(shouldAutoApproveIntentApprovalForTurn({ approvalPolicy: policy, configuredSandbox: "workspace-write", executionMode: "default" }), false);
+  }
+  assert.equal(shouldAutoApproveIntentApprovalForTurn({ approvalPolicy: "never", configuredSandbox: "read-only", executionMode: "default" }), false);
+  assert.equal(shouldAutoApproveIntentApprovalForTurn({ approvalPolicy: "never", configuredSandbox: "workspace-write", executionMode: "plan" }), false);
+  assert.equal(shouldAutoApproveIntentApprovalForTurn({ approvalPolicy: "never", configuredSandbox: "workspace-write", forcePlan: true }), false);
+  assert.equal(shouldAutoApproveIntentApprovalForTurn({ approvalPolicy: "never", configuredSandbox: "workspace-write", isWorkspaceManager: true }), false);
+});
+
+test("Full access auto-approve persists, delivers and resolves immediately without waiting", async () => {
+  const h = harness({ shouldAutoApprove: async () => true });
+  const { approvalId } = await h.service.request("session", "turn", proposal);
+  const expectedDecision = {
+    outcome: "approved" as const,
+    actions: proposal.actions,
+    constraints: FULL_ACCESS_AUTO_APPROVE_CONSTRAINTS
+  };
+  assert.deepEqual(await h.service.result(approvalId), { decision: expectedDecision, grantId: approvalId });
+  assert.deepEqual(h.events.map(e => e.event), ["approval.requested", "approval.decision", "approval.resolved"]);
+  assert.equal(h.pending.size, 0);
+  assert.equal(h.messages.length, 1);
+  assert.match(h.messages[0], /Auto-approved \(Full access\)/);
+  // Idempotent reconnect reuses the already-approved card without re-delivering.
+  assert.deepEqual(await h.service.request("session", "turn", proposal), { approvalId });
+  assert.equal(h.messages.length, 1);
+});
+
+test("Full access auto-approve fails closed on delivery error or policy check error", async () => {
+  const deliveryFailed = harness({ shouldAutoApprove: async () => true, deliveryError: true });
+  const { approvalId } = await deliveryFailed.service.request("session", "turn", proposal);
+  const failedResult = await deliveryFailed.service.result(approvalId);
+  assert.equal((failedResult as any).decision, "cancel");
+  assert.equal("grantId" in failedResult, false);
+  assert.equal(deliveryFailed.pending.size, 0);
+
+  const checkFailed = harness({ shouldAutoApprove: async () => { throw new Error("store unavailable"); } });
+  const pendingRequest = await checkFailed.service.request("session", "turn", proposal);
+  assert.deepEqual(await checkFailed.service.result(pendingRequest.approvalId), { pending: true });
+  assert.equal(checkFailed.pending.size, 1);
 });

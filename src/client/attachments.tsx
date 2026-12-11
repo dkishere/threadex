@@ -1,10 +1,10 @@
-import { CircleAlert, Download, FileText, Image as ImageIcon, Quote, X } from "lucide-react";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { CircleAlert, Download, FileText, Image as ImageIcon, Plus, Quote, X } from "lucide-react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { MessageAttachment } from "./appTypes";
 import { MAX_ATTACHMENT_BYTES, MAX_PATH_ATTACHMENT_BYTES, PASTED_TEXT_COMPACT_LINE_THRESHOLD, PASTED_TEXT_COMPACT_THRESHOLD } from "./appConstants";
-import { browserBridgeContextDetail, browserBridgeContextTitle, parseBrowserBridgeContext } from "./browserBridgeContext";
-import { parseTurnIssueContext, turnIssueContextDetail, turnIssueContextTitle } from "./turnIssueCopy";
+import { browserBridgeContextAttachmentName, browserBridgeContextDetail, browserBridgeContextTitle, parseBrowserBridgeContext } from "./browserBridgeContext";
+import { parseTurnIssueContext, turnIssueContextAttachmentName, turnIssueContextDetail, turnIssueContextTitle } from "./turnIssueCopy";
 
 const MonacoTextEditor = lazy(async () => {
   const module = await import("./MonacoDiffEditor");
@@ -24,6 +24,24 @@ const KNOWN_TEXT_FILE_NAMES = new Set([
   ".editorconfig", ".gitattributes", ".gitignore", ".npmrc", ".prettierrc", "dockerfile", "gemfile", "makefile",
   "procfile", "rakefile"
 ]);
+
+export function ComposerAttachmentPicker({ onFiles, disabledReason, inputLabel }: {
+  onFiles: (files: FileList | null) => void;
+  disabledReason?: string;
+  inputLabel?: string;
+}) {
+  const fileInput = useRef<HTMLInputElement>(null);
+  return <>
+    <button type="button" className="composer-icon composer-upload" title={disabledReason ?? "Attach files"}
+      aria-label="Attach files" disabled={Boolean(disabledReason)} onClick={() => fileInput.current?.click()}>
+      <Plus aria-hidden="true" />
+    </button>
+    <input ref={fileInput} type="file" multiple hidden aria-label={inputLabel} disabled={Boolean(disabledReason)} onChange={(event) => {
+      onFiles(event.currentTarget.files);
+      event.currentTarget.value = "";
+    }} />
+  </>;
+}
 
 export function AttachmentList({
   attachments,
@@ -278,8 +296,16 @@ export function isKnownTextAttachment(attachment: MessageAttachment) {
 }
 
 export function readAttachment(file: File): Promise<MessageAttachment> {
+  return readComposerAttachment(file);
+}
+
+export function readSideChatAttachment(file: File, sessionId: string): Promise<MessageAttachment> {
+  return readComposerAttachment(file, sessionId);
+}
+
+function readComposerAttachment(file: File, sideChatSessionId?: string): Promise<MessageAttachment> {
   if (file.size > MAX_ATTACHMENT_BYTES) {
-    return uploadAttachmentByPath(file);
+    return uploadAttachmentByPath(file, sideChatSessionId);
   }
 
   return new Promise((resolveAttachment, rejectAttachment) => {
@@ -304,12 +330,15 @@ export function readAttachment(file: File): Promise<MessageAttachment> {
   });
 }
 
-async function uploadAttachmentByPath(file: File): Promise<MessageAttachment> {
+async function uploadAttachmentByPath(file: File, sideChatSessionId?: string): Promise<MessageAttachment> {
   if (file.size > MAX_PATH_ATTACHMENT_BYTES) {
     throw new Error(`${file.name} is larger than ${formatBytes(MAX_PATH_ATTACHMENT_BYTES)}`);
   }
 
-  const response = await fetch("/api/attachments/upload", {
+  const url = sideChatSessionId
+    ? `/api/attachments/upload?sideChatSessionId=${encodeURIComponent(sideChatSessionId)}`
+    : "/api/attachments/upload";
+  const response = await fetch(url, {
     method: "POST",
     headers: {
       "Content-Type": file.type || "application/octet-stream",
@@ -341,7 +370,8 @@ async function uploadAttachmentByPath(file: File): Promise<MessageAttachment> {
     name: attachment.name,
     type: attachment.type,
     size: attachment.size,
-    path: attachment.path
+    path: attachment.path,
+    ...(typeof attachment.fileUrl === "string" ? { fileUrl: attachment.fileUrl } : {})
   };
 }
 
@@ -370,6 +400,100 @@ export function browserBridgeContextFromAttachment(attachment: MessageAttachment
 
 export function turnIssueContextFromAttachment(attachment: MessageAttachment) {
   return parseTurnIssueContext(readTextAttachment(attachment) ?? "");
+}
+
+function createInlineJsonAttachment(id: string, name: string, payload: unknown): MessageAttachment {
+  const json = JSON.stringify(payload, null, 2);
+  return {
+    id,
+    name,
+    type: "application/json",
+    size: new TextEncoder().encode(json).byteLength,
+    dataUrl: `data:application/json;charset=utf-8,${encodeURIComponent(json)}`
+  };
+}
+
+function findLeadingJsonObjectEnd(value: string, start: number): number {
+  if (value[start] !== "{") {
+    return -1;
+  }
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  for (let index = start; index < value.length; index += 1) {
+    const char = value[index];
+    if (quoted) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === "\\") {
+        escaped = true;
+      } else if (char === "\"") {
+        quoted = false;
+      }
+      continue;
+    }
+    if (char === "\"") {
+      quoted = true;
+    } else if (char === "{") {
+      depth += 1;
+    } else if (char === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return index;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Extracts leading Browser Bridge or Threadex issue context JSON blocks from
+ * plain user prompt text so dialogs render them as AttachmentList cards.
+ */
+export function extractInlineContextAttachments(
+  value: string,
+  idPrefix: string
+): { text: string; attachments: MessageAttachment[] } {
+  const attachments: MessageAttachment[] = [];
+  let remaining = value;
+
+  while (true) {
+    const start = remaining.length - remaining.trimStart().length;
+    const end = findLeadingJsonObjectEnd(remaining, start);
+    if (end < 0) {
+      break;
+    }
+
+    const rawJson = remaining.slice(start, end + 1);
+    const browserContext = parseBrowserBridgeContext(rawJson);
+    if (browserContext) {
+      attachments.push(createInlineJsonAttachment(
+        `${idPrefix}:inline-context:${attachments.length}`,
+        browserBridgeContextAttachmentName(browserContext),
+        browserContext
+      ));
+      remaining = remaining.slice(end + 1).trimStart();
+      continue;
+    }
+
+    const turnIssueContext = parseTurnIssueContext(rawJson);
+    if (turnIssueContext) {
+      attachments.push(createInlineJsonAttachment(
+        `${idPrefix}:inline-context:${attachments.length}`,
+        turnIssueContextAttachmentName(turnIssueContext),
+        turnIssueContext
+      ));
+      remaining = remaining.slice(end + 1).trimStart();
+      continue;
+    }
+
+    break;
+  }
+
+  return {
+    text: attachments.length > 0 ? remaining.trim() : value,
+    attachments
+  };
 }
 
 export function readTextAttachment(attachment: MessageAttachment) {

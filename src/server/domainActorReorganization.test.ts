@@ -240,7 +240,9 @@ test("signed-in HTTP reorganization commits or rolls back as one PostgreSQL tran
     assert.deepEqual(await actors(), before, "the database keeps no part of a failed request");
     assert.equal((await post(body)).status, 200);
     const after = await actors();
-    assert.deepEqual(after.filter(actor => actor.parentActorId === null).map(actor => actor.id).sort(), ["anya", "blockers", "chisato", "hatsune", "sakura", "usagi"]);
+    const roots = after.filter(actor => actor.parentActorId === null).map(actor => actor.id);
+    assert.deepEqual(roots.filter(id => !id.startsWith("actor_")).sort(), ["anya", "blockers", "chisato", "hatsune", "sakura", "usagi"]);
+    assert.equal(roots.filter(id => id.startsWith("actor_")).length, 1, "the registered project gets one default project actor");
     const room = await (await fetch(`${first.base}/room`, { headers })).json();
     assert.equal("reorganizations" in room, false, "the polled room omits the audit");
     await closeServer(); await sessions.close();

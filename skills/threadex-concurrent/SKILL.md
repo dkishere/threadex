@@ -9,7 +9,7 @@ Threadex injects this entire skill into participating runners automatically, inc
 
 ## Delegate as main
 
-Main can create workers itself with the session-inspector CLI when the user asks for delegation, parallel work or another model or provider. Workers may run any model, including the other provider (Claude or Codex); the session becomes main of a new group if it has none.
+Main can create workers itself with the session-inspector CLI when the user asks for delegation, parallel work or another model or runtime/provider. Workers may run any supported model across runtimes (Codex, Claude Code, or Antigravity/AGY); the session becomes main of a new group if it has none.
 
 1. `concurrent_spawn` with a stable `requestId`, a complete `task`, and an explicit `model`/`modelReasoningEffort` chosen with the guide below. The worker sees main's history only up to the latest completed turn, never the current turn, so the brief must state the objective, the files the worker owns, constraints and the expected result. Give parallel writers disjoint files: all workers share the project directory and there is no merge.
 2. Continue independent work, then call `concurrent_wait` (`mode: "all"` by default, or `"any"`; optional `localIds`, `timeoutSeconds` up to 540, with the shell timeout set above it). It blocks inside your turn and returns each settled worker's conclusion and change list. Results returned there are not delivered again; a result already being steered to you arrives as a message instead. On `timedOut`, call it again or continue.
@@ -21,17 +21,17 @@ Use `wait_for_task_end` only for unrelated tasks. If you end your turn instead o
 
 Always pass `model` explicitly. If you omit it, the worker uses main's model, which is often stronger than the work needs. Choose the workload tier by the strongest requirement of the work, not by quota savings, and do not split complex work just to justify a cheaper model. Use `session-inspector help concurrent_spawn` to read the current model IDs for each tier and provider.
 
-| Workload | Codex | Claude |
-| --- | --- | --- |
-| Mechanical work with explicit targets, methods and outcomes; routine commands, known checks, specified lookups | Luna | Haiku |
-| Routine small development, lookups and ordinary debugging; never prompt work | Terra | Sonnet |
-| Default implementation worker: substantive features and UI work, regression tests, specified migrations, bounded reviews, log or root-cause investigation, performance and prompt work | Sol | Opus or Fable |
-| Exception tier: unresolved architecture or security analysis, difficult reasoning, or a failure the default tier already showed | Astra | Fable |
+| Workload | Codex | Claude | AGY (Gemini) |
+| --- | --- | --- | --- |
+| Mechanical work with explicit targets, methods and outcomes; routine commands, known checks, specified lookups | Luna | Haiku | Hydrogen |
+| Routine small development, lookups and ordinary debugging; never prompt work | Terra | Sonnet | Neon (or AGY Sonnet) |
+| Default implementation worker: substantive features and UI work, regression tests, specified migrations, bounded reviews, log or root-cause investigation, performance and prompt work | Sol | Opus or Fable | Neon (or AGY Opus) |
+| Exception tier: unresolved architecture or security analysis, difficult reasoning, or a failure the default tier already showed | Astra | Fable | Carbon |
 
-- Use the recommended ID from the tool help for each tier. `gpt-5.6-terra` is an old alias of Luna.
-- Choose the provider the user names. Otherwise prefer the other provider for an independent review or second opinion, and the same provider when the worker must follow your toolchain closely.
-- Effort: `low` for mechanical work, `medium` for settled implementation, and higher only for a concrete reasoning difficulty. Claude models accept `low` to `max`; Codex Luna, Terra, Sol and Astra also accept `ultra`.
-- For routine rework, give targeted feedback at the same tier first. Move up one tier (Luna → Terra → Sol → Astra, or Haiku → Sonnet → Opus/Fable) only after an observed failure, and say why the lower tier was insufficient.
+- Use the recommended ID from `session-inspector help concurrent_spawn` for each tier and provider (for example `gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-astra`). `gpt-5.6-terra` is an old alias of Luna.
+- Choose the provider/model the user names. Otherwise prefer another provider for an independent review or second opinion, and the same provider when the worker must follow your toolchain closely.
+- Effort: pass `workloadKind` (`mechanical`, `reasoning`, `deep_reasoning`) for automatic effort, or set `modelReasoningEffort` explicitly when requested (`low` for mechanical work, `medium` for settled implementation, higher only for concrete reasoning difficulty). Claude and AGY models accept `low` to `max`; Codex Luna, Terra, Sol and Astra also accept `ultra`.
+- For routine rework, give targeted feedback at the same tier first. Move up one tier (Luna → Terra → Sol → Astra, Haiku → Sonnet → Opus/Fable, or Hydrogen → Neon → Carbon) only after an observed failure, and say why the lower tier was insufficient.
 
 ## Talk to teammates
 
@@ -63,4 +63,4 @@ Call `concurrent_send` with these arguments (substitute the real teammate and re
 
 Finish with your conclusion, concrete change list, verification actually performed, and unresolved issues. Identify incomplete or failed work accurately. Threadex automatically persists and forwards the result, recorded changes, local ID, session ID and turn ID to main; do not send a duplicate completion message manually. Main integrates already-performed work using its own context rather than repeating it.
 
-A Codex worker forked from a Codex turn is ephemeral and released after its turn. A later explicit follow-up creates a fresh fork at the original boundary with saved DB context; the vanished native thread cannot be resumed. Other workers (Claude sources or workers, or turns without a native link) start their own resumable thread seeded with the saved source transcript up to the boundary. Use saved-session inspection only when the supplied recap omits details you need.
+A Codex worker forked from a Codex turn is ephemeral and released after its turn. A later explicit follow-up creates a fresh fork at the original boundary with saved DB context; the vanished native thread cannot be resumed. Other workers (Claude or AGY sources or workers, or turns without a native link) start their own resumable thread seeded with the saved source transcript up to the boundary. Use saved-session inspection only when the supplied recap omits details you need.

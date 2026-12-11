@@ -1,4 +1,4 @@
-import type { ActorRoom, ActorRound, ActorWorkItem, DomainActor } from "../domainActors";
+import type { ActorRoom, ActorRound, ActorWorkItem } from "../domainActors";
 import { actorRoundtableUserPrompt } from "./actorRoundtables";
 import { actorFollowupTurnId } from "./domainActorContext";
 import { sessionMentionUserPrompt } from "./sessionActorMentions";
@@ -41,39 +41,6 @@ export async function selectCrossWorkspaceUserMessages(input: {
     if (offset + batch.length === input.messages.length) return { decision, forwardedUserMessages: selected };
   }
   throw new Error("A cross-workspace handoff needs the user's own messages.");
-}
-
-export const CROSS_WORKSPACE_ACTOR_DENIED = "Cross-workspace actor access needs one of the user's own messages in this task to explicitly name the target workspace "
-  + "(its name, ID or a threadex://<workspace>/ link) or the target actor. Actor-written briefs, memory and other actors' replies do not count. "
-  + "Ask the user to name the workspace or actor, or propose the follow-up in your final response.";
-
-const ASCII_WORD = /[a-z0-9_\-]/;
-const normalize = (value: string) => value.normalize("NFKC").toLowerCase();
-
-/** A whole-token mention: an ASCII term must not be part of a longer ASCII word; CJK terms have no word boundaries. */
-function mentions(message: string, term: string) {
-  const needle = normalize(term).trim();
-  if (needle.length < 2) return false;
-  for (let index = message.indexOf(needle); index >= 0; index = message.indexOf(needle, index + 1)) {
-    const before = message[index - 1], after = message[index + needle.length];
-    const asciiStart = ASCII_WORD.test(needle[0]), asciiEnd = ASCII_WORD.test(needle.at(-1)!);
-    if ((!asciiStart || !before || !ASCII_WORD.test(before)) && (!asciiEnd || !after || !ASCII_WORD.test(after))) return true;
-  }
-  return false;
-}
-
-/** The user's message names this workspace: its ID, its name or one of its threadex:// links. */
-export function userMessageNamesWorkspace(message: string | undefined, workspace: { id: string; name: string }) {
-  if (!message) return false;
-  const text = normalize(message);
-  return text.includes(normalize(`threadex://${encodeURIComponent(workspace.id)}/`)) || mentions(text, workspace.id) || mentions(text, workspace.name);
-}
-
-/** The user's message names this actor: its ID, its full name or one part of a "名字 · 職責" style name. */
-export function userMessageNamesActor(message: string | undefined, actor: Pick<DomainActor, "id" | "name">) {
-  if (!message) return false;
-  const text = normalize(message);
-  return mentions(text, actor.id) || mentions(text, actor.name) || actor.name.split(/[·・|｜/]/).some(part => mentions(text, part));
 }
 
 function roundUserMessages(round: ActorRound | undefined): string[] {

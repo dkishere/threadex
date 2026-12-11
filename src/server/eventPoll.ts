@@ -35,6 +35,7 @@ export function clientEvent(event: RingEvent): RingEvent | null {
     // transcript cards; the remaining types only invalidate local state.
     case "runner.approval.requested":
     case "runner.developer_instructions":
+    case "runner.steer":
     case "todo.changed":
       payload = event.payload;
       break;

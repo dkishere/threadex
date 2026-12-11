@@ -11,7 +11,7 @@ function account(overrides: Partial<ClaudeAccount> = {}): ClaudeAccount {
     id: "claude-max", name: "Claude Max", configDir: "/tmp/claude-max", email: "me@example.com",
     organization: null, subscriptionType: "max", loggedIn: true,
     quotaSnapshot: { fiveHour: { usedPercent: 30, resetsAt: now + 3_600_000 }, weekly: { usedPercent: 55, resetsAt: now + 86_400_000 } },
-    quotaUpdatedAt: null, quotaError: null,
+    quotaUpdatedAt: new Date(now - 60_000).toISOString(), quotaError: null,
     ...overrides
   };
 }
@@ -46,7 +46,11 @@ test("Claude windows past their reset show no stale percentage and ask for a ref
   assert.equal(formatClaudeRemaining(expired, now), "20%");
   assert.equal(claudeUsageNeedsRefresh(expired, now), true);
   assert.equal(claudeUsageNeedsRefresh(account(), now), false);
+  assert.equal(claudeUsageNeedsRefresh(account(), now + 9 * 60_000), true);
+  assert.equal(claudeUsageNeedsRefresh(account({ quotaUpdatedAt: null }), now), true);
   assert.equal(claudeUsageNeedsRefresh(account({ quotaSnapshot: { fiveHour: { usedPercent: null, resetsAt: now + 1 } } }), now), true);
+  // A new 5h window seen only through a run-time limit event has a reset but no percentage yet.
+  assert.equal(claudeUsageNeedsRefresh(account({ quotaSnapshot: { fiveHour: { usedPercent: null, resetsAt: now + 1 }, weekly: { usedPercent: 16, resetsAt: now + 86_400_000 } } }), now), true);
   assert.equal(claudeUsageNeedsRefresh(account({ quotaSnapshot: null }), now), true);
   assert.equal(claudeUsageNeedsRefresh(account({ quotaSnapshot: null, loggedIn: false }), now), false);
 });

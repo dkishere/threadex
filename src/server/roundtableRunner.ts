@@ -1,9 +1,11 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isClaudeModel } from "../modelCatalog";
+import { isAgyModel, isClaudeModel, isKiroModel, type ModelProvider } from "../modelCatalog";
 import { IsolatedLunaRunner } from "./isolatedLunaRunner";
 import { runClaudeOneShot } from "./claudeOneShot";
+import { runAgyOneShot } from "./agyOneShot";
+import { runKiroOneShot } from "./kiroOneShot";
 import { buildSideChatSessionInspectorConfig } from "./sessionQuestion";
 import type { SessionRecord } from "./sessionStore";
 import { resolveBrowserBridgeCli } from "./browserBridgeCommand";
@@ -18,7 +20,7 @@ const ROUNDTABLE_RULES = [
 const ACTOR_TOOLS_RULE = [
   "The supplied context is deliberately brief. When it is not enough, look things up yourself: read the host session and its linked turns with the session_inspector tools, and use web search for current external facts.",
   "Your current working directory is a private scratch directory, deleted afterwards. Writing and running throwaway scripts there to verify a claim is verification, not implementation, and is allowed; never write anywhere else.",
-  "End your answer with a short section headed \"Verification scope\": what you looked up or verified, and what you did not run or could not verify. Keep it separate from your positions."
+  "For prose answers, end with a short section headed \"Verification scope\": what you looked up or verified, and what you did not run or could not verify. For structured review reports, put this information in evidenceUsed and ownerChecks inside the JSON."
 ].join(" ");
 const NO_TOOLS_RULE = "Use only the supplied conversation context; do not invoke tools.";
 const CLAUDE_ACTOR_TOOLS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "WebFetch"];
@@ -27,9 +29,9 @@ const CLAUDE_ACTOR_TOOLS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "We
 export type RoundtableActorTools = { serverUrl: string; session: SessionRecord };
 export type RoundtableInference = {
   model: string; effort: string; systemPrompt: string; prompt: string;
-  codexHome: string; authRaw?: string; claudeConfigDir?: string | null; signal: AbortSignal;
+  codexHome: string; authRaw?: string; claudeConfigDir?: string | null; agyConfigDir?: string | null; kiroConfigDir?: string | null; signal: AbortSignal;
   actorTools?: RoundtableActorTools;
-  onEvent?: (provider: "codex" | "claude", event: unknown) => void;
+  onEvent?: (provider: ModelProvider, event: unknown) => void;
 };
 
 export function roundtableInstructions(input: Pick<RoundtableInference, "actorTools" | "systemPrompt">) {
@@ -62,6 +64,29 @@ export async function runRoundtableInference(input: RoundtableInference) {
           githubReadCli,
           allowedTools: CLAUDE_ACTOR_TOOLS
         } : {}) });
+    } finally { rmSync(cwd, { recursive: true, force: true }); }
+  }
+  if (isAgyModel(input.model) || isKiroModel(input.model)) {
+    const kiro = isKiroModel(input.model);
+    const cwd = mkdtempSync(join(tmpdir(), "threadex-roundtable-"));
+    try {
+      return await (kiro ? runKiroOneShot : runAgyOneShot)({
+        model: input.model,
+        reasoningEffort: input.effort,
+        systemPrompt: instructions,
+        prompt: input.prompt,
+        configDir: kiro ? input.kiroConfigDir : input.agyConfigDir,
+        cwd,
+        signal: input.signal,
+        onEvent: event => input.onEvent?.(kiro ? "kiro" : "agy", event),
+        ...(inspector ? {
+          scratchDir: cwd,
+          allowReadTools: true,
+          inspectorCli: inspector,
+          browserBridgeCli,
+          githubReadCli
+        } : {})
+      });
     } finally { rmSync(cwd, { recursive: true, force: true }); }
   }
   // The Codex runner's temp workspace is the scratch directory; it is deleted with the runner.

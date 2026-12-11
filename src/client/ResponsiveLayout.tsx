@@ -7,6 +7,7 @@ const noopRunningSessionCount = () => undefined;
 const RunningSessionCountContext = createContext<(count: number) => void>(noopRunningSessionCount);
 const CompactLayoutContext = createContext(false);
 const CloseMiddlePanelContext = createContext<() => void>(() => undefined);
+const OpenMiddlePanelContext = createContext<() => void>(() => undefined);
 
 export function useCompactLayout() {
   return useContext(CompactLayoutContext);
@@ -18,6 +19,10 @@ export function useSetRunningSessionCount() {
 
 export function useCloseMiddlePanel() {
   return useContext(CloseMiddlePanelContext);
+}
+
+export function useOpenMiddlePanel() {
+  return useContext(OpenMiddlePanelContext);
 }
 
 export function ResponsiveLayout({ children }: { children: ReactNode }) {
@@ -93,7 +98,7 @@ export function ResponsiveLayout({ children }: { children: ReactNode }) {
       </div>
       {menuOpen && <button className="layout-backdrop" aria-label="Close navigation" onClick={() => { setMenuOpen(false); controls.current?.querySelector<HTMLButtonElement>(".layout-menu-toggle")?.focus(); }} />}
       <CompactLayoutContext.Provider value={compact}>
-        <CloseMiddlePanelContext.Provider value={closeMiddlePanel}>{children}</CloseMiddlePanelContext.Provider>
+        <CloseMiddlePanelContext.Provider value={closeMiddlePanel}><OpenMiddlePanelContext.Provider value={() => setMiddleOpen(true)}>{children}</OpenMiddlePanelContext.Provider></CloseMiddlePanelContext.Provider>
       </CompactLayoutContext.Provider>
     </div>
   </RunningSessionCountContext.Provider>;

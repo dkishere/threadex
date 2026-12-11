@@ -1,0 +1,38 @@
+{
+  "schemaVersion": "threadex-review.v1",
+  "target": "Illustrative review of the session switch change",
+  "contract": { "status": "requested", "source": "Task request to preserve each session's pending draft" },
+  "scopeExclusions": [],
+  "evidenceUsed": ["Code inspection of the session selector and draft store"],
+  "verdict": "changes-requested",
+  "counts": { "block": 0, "shouldFix": 1, "track": 0, "notes": 0, "dropped": 0 },
+  "findings": [{
+    "id": "F1",
+    "title": "Switching sessions clears the pending draft",
+    "type": "function-break",
+    "driftKind": null,
+    "counterexample": {
+      "actor": "User with two open sessions",
+      "state": "Session A has an unsent draft",
+      "action": "Select B and return to A",
+      "expected": "The composer restores A's draft",
+      "actual": "The selection handler clears A's draft before reading B"
+    },
+    "locations": ["src/client/SessionSelector.tsx:42"],
+    "levels": {
+      "scenario": { "reach": "group", "function": "core", "level": 2, "reason": "People switching between tasks encounter it in the composer." },
+      "exposure": { "kind": "destruction", "asset": "pending draft", "level": 2, "reason": "The user must type the unsent request again." },
+      "longTerm": { "kind": "none", "asset": null, "level": 1, "reason": "The saved task history remains intact." }
+    },
+    "evidence": { "level": "confirmed", "source": ["code"], "unverified": null },
+    "priority": "should-fix",
+    "action": "fix",
+    "actionDetail": "Save the departing session's draft before loading the selected session.",
+    "disprovedIf": "Returning to A restores the original text.",
+    "disagreements": []
+  }],
+  "notes": [],
+  "acceptedRisks": [],
+  "ownerChecks": [],
+  "dropped": []
+}

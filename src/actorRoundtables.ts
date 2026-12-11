@@ -35,6 +35,6 @@ export type StartActorRoundtable = {
   /** Project group chat that opens the round table; its session runs in that project. null is the Unassigned chat. */
   chatProjectId?: string | null;
   /** The group chat's active gear; the round table session and its host response use it, like the session composer's gear box. */
-  hostProfile?: { model: string; effort: string };
+  hostProfile?: { model: string; effort: string; fastMode?: boolean };
 };
 export const actorRoundtablesPath = (workspaceId: string) => `/api/domain-actors/${encodeURIComponent(workspaceId)}/roundtables`;

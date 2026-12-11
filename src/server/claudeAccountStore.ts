@@ -179,6 +179,11 @@ export async function mergeClaudeAccountQuota(
  */
 export function mergeClaudeQuotaSnapshot(current: ClaudeQuotaSnapshot | null, patch: ClaudeQuotaSnapshot): ClaudeQuotaSnapshot {
   const merged: ClaudeQuotaSnapshot = { ...(current ?? {}), ...stripUndefined(patch) };
+  if (patch.source === "usage") {
+    if (!patch.fiveHour) delete merged.fiveHour;
+    if (!patch.weekly) delete merged.weekly;
+    return merged;
+  }
   for (const key of ["fiveHour", "weekly"] as const) {
     const previous = current?.[key];
     const next = patch[key];

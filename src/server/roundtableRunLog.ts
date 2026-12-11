@@ -1,6 +1,7 @@
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
+import type { ModelProvider } from "../modelCatalog";
 import type { RoundtableAttempt } from "../roundtable";
 
 // Keep diagnostics outside ephemeral provider homes. Never record outbound
@@ -41,7 +42,7 @@ export class RoundtableRunLog {
     this.attempt.eventCount++;
   }
 
-  providerEvent(provider: "codex" | "claude", value: unknown) {
+  providerEvent(provider: ModelProvider, value: unknown) {
     const message = value && typeof value === "object" ? value as Record<string, any> : {};
     const event = String(message.method ?? message.type ?? "event");
     // Thinking deltas still establish activity without storing private reasoning.

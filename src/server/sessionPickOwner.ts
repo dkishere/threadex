@@ -1,5 +1,6 @@
 import { buildCodexReference } from "../codexReference";
 import { actorAllowedModels } from "../modelCatalog";
+import { SIDE_CHAT_MAX_ACTORS } from "../sideChatRoom";
 import { actorInProjectChat, type ActorRoom, type ActorRound, type ActorTaskBinding, type SubmitActorRequest } from "../domainActors";
 import { actorSessionWork } from "./actorNativeAgents";
 import type { CodexProject } from "./codexProjects";
@@ -79,6 +80,7 @@ export function pickOwnerMessage(session: PickOwnerSession, message: string, lat
 /** Validates the click and builds the round: the session's project group chat picks its owner. */
 export function pickOwnerRequest(input: PickOwnerInput & { body: unknown; latestRequest?: string }): { request: SubmitActorRequest; binding: ActorTaskBinding } {
   const value = input.body && typeof input.body === "object" ? input.body as Record<string, unknown> : {};
+  if (value.workspaceId !== undefined && value.workspaceId !== input.session.workspaceId) throw new PickOwnerError(404, "session_not_found", "Session not found in this workspace.");
   if (typeof value.requestId !== "string" || !/^[\w-]{1,100}$/.test(value.requestId)) throw new PickOwnerError(400, "pick_owner_invalid", "requestId is required (1–100 letters, digits, underscores or hyphens).");
   if (typeof value.message !== "string" || !value.message.trim() || value.message.length > 90_000) throw new PickOwnerError(400, "pick_owner_invalid", "Type the follow-up message for the group chat.");
   if (value.attachments !== undefined && !(Array.isArray(value.attachments) && !value.attachments.length)) throw new PickOwnerError(400, "pick_owner_invalid", "Files cannot be sent with a group follow-up yet. Remove them or the session.");
@@ -91,8 +93,24 @@ export function pickOwnerRequest(input: PickOwnerInput & { body: unknown; latest
   // Sent from a group chat composer: that chat must be the session's own project chat.
   if (value.chatProjectId !== undefined && value.chatProjectId !== projectId)
     throw new PickOwnerError(409, "session_project_unresolved", `This session belongs to project ${status.projectName}; send its follow-up from that project's group chat.`);
+  const recipients = value.namedActorIds;
+  if (recipients !== undefined && (!Array.isArray(recipients) || recipients.length > SIDE_CHAT_MAX_ACTORS
+    || recipients.some(id => typeof id !== "string" || !id.trim()))) {
+    throw new PickOwnerError(400, "pick_owner_invalid", `Address up to ${SIDE_CHAT_MAX_ACTORS} actors per message.`);
+  }
+  const namedActorIds = [...new Set<string>(recipients ?? [])];
+  for (const actorId of namedActorIds) {
+    const actor = input.room.actors.find(candidate => candidate.id === actorId);
+    if (!actor || !actorInProjectChat(input.room.actors, actorId, projectId)) {
+      throw new PickOwnerError(400, "pick_owner_invalid", "Mentioned actors must belong to this session's project.");
+    }
+    if (!actorExecutionModels(actorAllowedModels(actor), input.model).length) {
+      throw new PickOwnerError(400, "pick_owner_invalid", `${actor.name} has no permitted model in this session's provider.`);
+    }
+  }
   return {
     request: { workspaceId: input.session.workspaceId, requestId: value.requestId, userPrompt: pickOwnerMessage(input.session, value.message, input.latestRequest), chatProjectId: projectId,
+      ...(namedActorIds.length ? { namedActorIds } : {}),
       sessionTarget: { sessionId: input.session.id, projectId, model: input.model, takeover: true } },
     binding: { workspaceId: input.session.workspaceId, cwd: input.session.cwd, projectId, source: "session" }
   };

@@ -3,32 +3,28 @@ const LEGACY_CONTEXT_FORK_USER_SUFFIX_END = "This appended suffix is operational
 const CONTEXT_FORK_USER_SUFFIX_START = "[CONTEXT FORK REQUEST]";
 const CONTEXT_FORK_USER_SUFFIX_END = "[END CONTEXT FORK REQUEST]";
 
-const CONTEXT_FORK_PROMPT = [
+const CONTEXT_FORK_ORCHESTRATION_PROMPT = [
   CONTEXT_FORK_USER_SUFFIX_START,
+  "Handle the user's current request in a new child session instead of doing it here.",
+  "This handoff instruction applies only to this explicit context-fork turn. It does not apply to the child or later parent follow-ups, and does not change filesystem or approval permissions.",
   "",
-  "Handle the user's actual request in a new child session.",
-  "This handoff instruction applies only to this explicit context-fork turn. It does not apply to the child or later follow-ups, and does not change filesystem or approval permissions.",
+  "1. Prepare the shortest focused handoff for the current task only (use the language of the user's actual request, ignoring wrapper and operational instructions):",
+  "   - State the current objective, precise references to necessary context verified accessible to the child (tell it what to read first; supply only minimum missing facts or report an access gap), and only essential decisions, constraints, corrections, or acceptance criteria absent from those sources.",
+  "   - Omit unrelated parent conversation history. Do not wrap earlier parent turns as \"original user prompt\" or \"canonical request\", and do not copy source contents or repeat environment, AGENTS.md, skill, or Threadex boilerplate.",
   "",
-  "1. Prepare the shortest handoff that lets the child act correctly: state the current objective, precise references to necessary context, and only essential information missing from those sources.",
-  "   - Use the language of the user's actual request, ignoring wrapper and operational instructions.",
-  "   - Verify that referenced sources exist and are available to the child through its files, attachments or tools; parent access alone does not establish child access. Tell the child what to read first. If access cannot be established, supply the minimum missing context or report the access gap.",
-  "   - Do not copy or summarize information already available in those sources merely to make the prompt self-contained. Add only necessary decisions, constraints, current state, next steps or acceptance criteria absent there. Preserve required canonical wording and attachment delivery; clearly identify new corrections that supersede earlier assumptions.",
-  "   - Do not repeat environment details or instructions supplied by AGENTS.md, skills, or Threadex injection (workspace layout, shell, sandbox/approval rules, tool usage, or generic development commands). Include only task-specific exceptions or essential facts the child cannot obtain there, such as an external artifact path or an active process identifier.",
-  "   - Resolve ambiguous references with precise source locations. Do not assume the child inherits the parent conversation or require it to reconstruct the task from unrelated history.",
+  "2. Call `session-inspector create_task` exactly once with that prompt and an optional concise title. Omit model settings unless a different model or reasoning effort is clearly beneficial.",
   "",
-  "2. Call `session-inspector create_task` exactly once with that prompt and an optional concise title.",
-  "   - Omit model settings unless a different model or reasoning effort is clearly beneficial.",
+  "3. Do not perform the requested work in this parent session, and do not use `spawn_agent`, `todo_create_task`, or any other mechanism to create the child task.",
   "",
-  "3. Do not perform the requested work in this parent session.",
-  "   Do not use `spawn_agent`, `todo_create_task`, or any other mechanism to create the child task.",
-  "",
-  "4. After creation succeeds, briefly return the child session link.",
-  "   Later requests sent to this parent belong to this parent. Perform them here unless the user explicitly requests another handoff; creating this child does not make it the default destination for future work.",
-  "",
+  "4. After creation succeeds, briefly return the child session link. Later requests sent to this parent belong to this parent; creating this child does not make it the default destination for future work.",
   CONTEXT_FORK_USER_SUFFIX_END
 ].join("\n");
 
-export const CONTEXT_FORK_USER_SUFFIX = CONTEXT_FORK_PROMPT;
+export const CONTEXT_FORK_USER_SUFFIX = [
+  CONTEXT_FORK_USER_SUFFIX_START,
+  "Create one child session for the current request above with `session-inspector create_task` (exactly once; do not use `spawn_agent`, `todo_create_task`, or perform the work here). Follow the Context Fork instructions in the language of the user's actual request, ignoring wrapper and operational instructions.",
+  CONTEXT_FORK_USER_SUFFIX_END
+].join("\n");
 
 /**
  * Removes the Threadex-only context-fork contract from a native Codex
@@ -52,7 +48,7 @@ export function stripContextForkOperationalSuffix(value: unknown) {
 }
 
 export function buildContextForkOrchestrationPrefix() {
-  return CONTEXT_FORK_PROMPT;
+  return CONTEXT_FORK_ORCHESTRATION_PROMPT;
 }
 
 export function buildContextForkTaskPrefix(parentSessionId: string) {

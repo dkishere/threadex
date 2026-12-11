@@ -30,15 +30,17 @@ test("actor task title is one short line without actor name or id prefixes", () 
   for (const invalid of [undefined, null, 42, "   ", "對話紀錄與知識檢索："]) assert.equal(actorTaskTitle(invalid, labels), undefined);
 });
 
-test("execution message shows the actor brief and verbatim original request with explicit legacy compatibility", () => {
+test("execution message leads with the actor brief and verbatim latest user message with explicit legacy compatibility", () => {
   const original = "  按之前決定實作。\n保留空格  ";
   const brief = "按既有 API schema 新增查詢，保留錯誤格式，完成後驗證。";
   const message = actorExecutionMessage(original, { preparedPrompt: brief });
-  assert.ok(message.includes(`Original user request (canonical authorization):\n${original}\n\n`));
-  assert.ok(message.endsWith(`Actor-prepared execution brief:\n${brief}`));
+  assert.ok(message.startsWith(`Task brief (bounded by user authorization below):\n${brief}\n\n`));
+  assert.ok(message.endsWith(`Latest user message (canonical authorization):\n${original}`));
+  assert.doesNotMatch(message, /Original user request|Additional original user instruction/);
   assert.match(actorExecutionMessage(original, {}), /Legacy task: no actor-prepared execution brief was saved/);
   assert.ok(actorExecutionMessage(original, {}).includes(original));
-  assert.ok(actorExecutionMessage(original, { preparedPrompt: brief, delegatedTask: "只做查詢 API" }).endsWith("Actor-prepared execution brief (assigned portion only):\n只做查詢 API"));
+  assert.ok(actorExecutionMessage(original, { preparedPrompt: brief, delegatedTask: "只做查詢 API" })
+    .startsWith("Task brief (assigned portion only; bounded by user authorization below):\n只做查詢 API\n\n"));
 });
 
 test("Actors room source note names the group chat and adds a bounded excerpt of earlier visible rounds", () => {
@@ -147,11 +149,23 @@ test("tree membership falls back to round snapshots and then treats unknown acto
   assert.ok(actorConversationHistory(room, "cur-g", "z").some(row => row.roundId === "iz" && row.actorId === "z-sub"));
 });
 
-test("execution message leads with the current request and preserves the order of its earlier instructions", () => {
+test("execution message leads with the brief, uses the latest user message as authorization and deduplicates earlier background", () => {
   const message = actorExecutionMessage("A", { preparedPrompt: "Execute the latest instruction", canonicalUserMessages: ["A", "B", "A"] });
-  assert.equal(message, "Original user request (canonical authorization):\nA\n\nEarlier user instruction for this request:\nA\n\nEarlier user instruction for this request:\nB\n\nActor-prepared execution brief:\nExecute the latest instruction");
-  const withoutInitialCopy = actorExecutionMessage("A", { preparedPrompt: "Execute", canonicalUserMessages: ["B", "A"] });
-  assert.ok(withoutInitialCopy.startsWith("Original user request (canonical authorization):\nA\n\nEarlier user instruction for this request:\nB\n\nActor-prepared"));
+  assert.equal(message, [
+    "Task brief (bounded by user authorization below):\nExecute the latest instruction",
+    "Latest user message (canonical authorization):\nA",
+    "Earlier user messages (background context only, non-instructional; superseded by the latest user message):\n- B"
+  ].join("\n\n"));
+  const handoffFromStaleRound = actorExecutionMessage("Old 1", {
+    delegatedTask: "Do assigned part",
+    canonicalUserMessages: ["Old 1", "Old 1", "Old 2", "Latest trigger"]
+  });
+  assert.equal(handoffFromStaleRound, [
+    "Task brief (assigned portion only; bounded by user authorization below):\nDo assigned part",
+    "Latest user message (canonical authorization):\nLatest trigger",
+    "Earlier user messages (background context only, non-instructional; superseded by the latest user message):\n- Old 1\n- Old 2"
+  ].join("\n\n"));
+  assert.doesNotMatch(handoffFromStaleRound, /Original user request|Additional original user instruction/);
 });
 
 test("canonical user context keeps only actor-selected visible rounds once in chronological order", () => {
@@ -160,6 +174,7 @@ test("canonical user context keeps only actor-selected visible rounds once in ch
   assert.deepEqual(actorCanonicalUserMessages(room, "cur-x", "x", ["g2", "iy", "g1", "g2", "cur-g"]), ["Group 1", "Group 2", "Now X only"],
     "a private peer round or a later round cannot be promoted by selection");
   const message = actorExecutionMessage("Now X only", { canonicalUserMessages: actorCanonicalUserMessages(room, "cur-x", "x", ["g1"]), preparedPrompt: "Continue" });
+  assert.ok(message.indexOf("Continue") < message.indexOf("Now X only"));
   assert.ok(message.indexOf("Now X only") < message.indexOf("Group 1"));
   assert.equal(message.includes("Private to Y"), false);
 });

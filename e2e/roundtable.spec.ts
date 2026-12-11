@@ -1,8 +1,10 @@
 import { expect, test } from "./support/authenticated-test";
+import type { APIRequestContext, Page } from "@playwright/test";
 import { apiBaseUrl, selectSession } from "./support/mock-runner";
 import { scenarioSessions } from "./support/scenarios";
 import { DEFAULT_MODEL, MODEL_CATALOG, normalizeModelId } from "../src/modelCatalog";
 import type { RoundtableRound } from "../src/roundtable";
+import exampleReviewReport from "../skills/threadex-code-review/example.json" with { type: "json" };
 test.beforeEach(async ({ page }) => {
   await page.route("https://api.dicebear.com/**", route => route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#c4b5fd"/><circle cx="32" cy="32" r="18" fill="#7c3aed"/></svg>' }));
 });
@@ -114,14 +116,12 @@ test("saved actors can be edited in Settings, selected as defaults and reused in
   await expect(dialog.locator(".roundtable-actor-tile")).toHaveCount(3);
 });
 
-test("composer round table highlights the input and requires re-enabling for each prompt", async ({ page, request }) => {
+async function mockRoundtableSession(page: Page, request: APIRequestContext) {
   const session = scenarioSessions.switchAlpha;
   await selectSession(request, session.id);
   const baseline = await (await request.get(`${apiBaseUrl}/api/sessions/${session.id}/snapshot`)).json();
   const rounds: RoundtableRound[] = [];
   const submissions: any[] = [];
-  let nativeChatRequests = 0;
-  page.on("request", req => { if (req.url().endsWith("/api/chat") && req.method() === "POST") nativeChatRequests++; });
   await page.route("**/api/roundtable/sessions/*", route => route.fulfill({ json: { rounds } }));
   const sessionSnapshot = () => ({ ...baseline,
     turns: [...baseline.turns, ...rounds.map(round => ({ id: round.turnId, sessionId: session.id, userInput: round.prompt,
@@ -144,6 +144,61 @@ test("composer round table highlights the input and requires re-enabling for eac
     rounds.push(round);
     await route.fulfill({ status: 202, json: { sessionId: session.id, round } });
   });
+  return { session, baseline, rounds, submissions };
+}
+
+test("Round table Steer targets the current round and keeps a rejected draft", async ({ page, request }) => {
+  const { session, rounds, submissions } = await mockRoundtableSession(page, request);
+  const round: RoundtableRound = { turnId: "rt_steer_fixture", sessionId: session.id, prompt: "Discuss migration", revision: 1,
+    created: new Date().toISOString(), status: "actors", context: "Host constraints", summarizerModel: DEFAULT_MODEL,
+    hostModel: DEFAULT_MODEL, hostEffort: "high", answers: [], summary: "", error: null, tokenIn: 0, tokenOut: 0 };
+  rounds.push(round);
+  const steerRequests: Array<Record<string, unknown>> = [];
+  await page.route("**/api/runner/steer", async route => {
+    const body = route.request().postDataJSON();
+    steerRequests.push(body);
+    if (steerRequests.length === 1) {
+      await route.fulfill({ status: 409, json: { error: "This round has moved on. If the host is still running, try Steer again." } });
+      return;
+    }
+    await route.fulfill({ json: { ok: true, commandId: body.commandId, attachments: [] } });
+  });
+  await page.goto(`/?workspaceId=default&sessionId=${session.id}`);
+  const progress = page.locator(".messages .roundtable-turn").first();
+  await expect(progress).toContainText("Actors thinking");
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  const steer = page.getByRole("button", { name: "Steer", exact: true });
+  await expect(steer).toBeDisabled();
+  await expect(steer).toHaveAttribute("title", /Enter a message/);
+  await composer.fill("Prioritise downtime in the conclusion");
+  await expect(steer).toHaveAttribute("title", /host for this round/);
+  await steer.click();
+  await expect(page.getByText(/Steer failed: This round has moved on/).first()).toBeVisible();
+  await expect(composer).toHaveText("Prioritise downtime in the conclusion");
+  await composer.press("Control+Enter");
+  await expect(composer).not.toContainText("Prioritise downtime in the conclusion");
+  expect(steerRequests).toHaveLength(2);
+  for (const body of steerRequests) expect(body).toMatchObject({ sessionId: session.id, turnId: round.turnId,
+    roundtableHostGuidance: true, message: "Prioritise downtime in the conclusion" });
+  round.status = "host"; round.revision++;
+  await expect(progress).toContainText("Concluding");
+  await composer.fill("Keep the conclusion brief");
+  await expect(steer).toHaveAttribute("title", "Steer the round table host");
+  await steer.click();
+  await expect(composer).not.toContainText("Keep the conclusion brief");
+  expect(steerRequests).toHaveLength(3);
+  expect(steerRequests[2]).toMatchObject({ sessionId: session.id, turnId: round.turnId, message: "Keep the conclusion brief" });
+  expect(steerRequests[2]).not.toHaveProperty("roundtableHostGuidance");
+  round.status = "done"; round.revision++;
+  await expect(progress).toContainText("Complete");
+  await expect(steer).toHaveCount(0);
+  expect(submissions).toHaveLength(0);
+});
+
+test("composer round table highlights the input and requires re-enabling for each prompt", async ({ page, request }) => {
+  const { session, baseline, rounds, submissions } = await mockRoundtableSession(page, request);
+  let nativeChatRequests = 0;
+  page.on("request", req => { if (req.url().endsWith("/api/chat") && req.method() === "POST") nativeChatRequests++; });
   await page.goto(`/?workspaceId=default&sessionId=${session.id}`);
   const toggle = page.getByRole("button", { name: "Round table mode", exact: true });
   const surface = page.locator(".composer .composer-shell");
@@ -185,7 +240,7 @@ test("composer round table highlights the input and requires re-enabling for eac
   await expect(toggle).toHaveAttribute("aria-pressed", "false");
   await expect(surface).toHaveCSS("background-color", "rgb(255, 255, 255)");
   await expect(composer).not.toContainText("Discuss the migration options");
-  await expect(page.getByRole("button", { name: "Steer", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Steer", exact: true })).toBeDisabled();
   await toggle.click();
   await expect(settings.locator(".roundtable-actor-tile")).toHaveCount(2);
   await settings.getByRole("button", { name: "Close round table settings" }).click();
@@ -398,4 +453,231 @@ test("round table mode works before the first host session exists", async ({ pag
   await expect(composer).not.toContainText("A successful new round table topic");
   await toggle.click();
   await expect(page.getByRole("dialog", { name: "Round table settings" }).locator(".roundtable-actor-tile strong")).toHaveText(body.actors.map((actor: any) => actor.name));
+});
+
+test("saved summary and review conclusions open as cards while an unreadable reply stays visible", async ({ page, request }) => {
+  const session = scenarioSessions.switchAlpha;
+  await selectSession(request, session.id);
+  const baseline = await (await request.get(`${apiBaseUrl}/api/sessions/${session.id}/snapshot`)).json();
+  const actors = ["AstraXH", "OpusXH"].map(name => ({ id: name, name, model: DEFAULT_MODEL, effort: "high", systemPrompt: "" }));
+  const reply = { taskType: "research", template: "summary", overview: "Both actors support a schedule first. ".repeat(6),
+    sections: [
+      { title: "Proposals", items: Array.from({ length: 8 }, (_, index) => ({ title: `Proposal ${index + 1}: ship ${"a deliberately long unbroken heading ".repeat(2)}`,
+        text: `Evidence ${index + 1}: ${"long evidence ".repeat(30)}https://example.com/${"segment/".repeat(12)}`, actors: ["AstraXH", "OpusXH"] })) },
+      // The real host left the text of a question empty; that used to reject the whole reply.
+      { title: "Open questions", kind: "questions", items: [{ title: "Is waking per actor or per project?", text: "", actors: ["OpusXH"] }] }
+    ] };
+  const fenced = "```json\n" + JSON.stringify(reply) + "\n```";
+  const broken = "```json\n" + JSON.stringify(reply).slice(0, 200);
+  const makeRound = (turnId: string, summary: string): RoundtableRound => ({ turnId, sessionId: session.id, prompt: `Topic ${turnId}`, revision: 5,
+    created: new Date().toISOString(), status: "done", context: "", summarizerModel: DEFAULT_MODEL, hostModel: DEFAULT_MODEL, hostEffort: "high",
+    answers: actors.map(actor => ({ actor, text: `${actor.name} answer`, status: "done", error: null })), summary, synthesis: null, error: null, tokenIn: 0, tokenOut: 0 });
+  const exampleFinding = exampleReviewReport.findings[0];
+  const reviewReply = { taskType: "code_review", template: "review", report: {
+    ...exampleReviewReport, counts: { ...exampleReviewReport.counts, shouldFix: 3, track: 1 },
+    findings: [
+      { ...exampleFinding, id: "F10", title: "Both reviewers reproduced a draft loss" },
+      { ...exampleFinding, id: "F2", title: "Reviewers disagree about saved drafts", disagreements: [
+        { reviewer: "AstraXH", dimension: "actionDetail", level: null, reason: "Verify the restored draft before changing storage." },
+        { reviewer: "OpusXH", dimension: "actionDetail", level: "block", reason: "Fix storage before release." },
+        { reviewer: "AstraXH", dimension: "scenario.reach", level: "general", reason: "A normal session switch." },
+        { reviewer: "OpusXH", dimension: "scenario.reach", level: "edge", reason: "Only after a reload." },
+        { reviewer: "OpusXH", dimension: "scenario.function", level: "core", reason: "Restoring a draft is essential." }
+      ] },
+      { ...exampleFinding, id: "F3", title: "One reviewer found a stale draft" },
+      { ...exampleFinding, id: "F4", title: "One reviewer recommends monitoring", priority: "track", action: "track" }
+    ]
+  }, issues: [
+    { topic: "F10", positions: [{ view: "Draft loss is reproducible.", actors: ["AstraXH", "OpusXH"],
+      details: [{ actors: ["OpusXH"], detail: "Confirmed when returning to the first session." }] }] },
+    { topic: "F2", positions: [
+      { view: "The draft restores after a reload.", actors: ["AstraXH"] },
+      { view: "The draft is gone after a reload.", actors: ["OpusXH"] }
+    ] },
+    { topic: "F3", positions: [{ view: "The composer shows a stale draft.", actors: ["AstraXH"] }] },
+    { topic: "F4", positions: [{ view: "Monitor how often users hit the issue.", actors: ["OpusXH"] }] }
+  ] };
+  const reviewRound = makeRound("rt_review", ["```json", JSON.stringify(reviewReply), "```"].join("\n"));
+  reviewRound.context = "Review scope includes local session storage.";
+  reviewRound.answers.push({ actor: { ...actors[0], id: "skipped", name: "Skipped actor" }, text: "", status: "skipped", error: null });
+  const rounds = [makeRound("rt_fenced", fenced), makeRound("rt_broken", broken), reviewRound];
+  await page.route("**/api/roundtable/sessions/*", route => route.fulfill({ json: { rounds } }));
+  const sessionSnapshot = () => ({ ...baseline,
+    turns: [...baseline.turns, ...rounds.map((round, index) => ({ id: round.turnId, sessionId: session.id, userInput: round.prompt, agentResponse: round.summary, status: "done",
+      created: new Date(Date.now() + index * 1000).toISOString(), tokenIn: 0, tokenOut: 0, runnerPid: null, runnerLogPath: null, pendingReason: null,
+      requestMetadata: { roundtable: true }, liveItems: [], developerInstructions: [], steerMessages: [] }))] });
+  await page.route(`**/api/sessions/${session.id}/snapshot`, route => route.fulfill({ json: sessionSnapshot() }));
+  await page.route("**/api/workspace/snapshot*", async route => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    if (payload.activeSessionId === session.id && payload.activeSession) payload.activeSession = sessionSnapshot();
+    await route.fulfill({ response, json: payload });
+  });
+  for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 800 }]) {
+    await page.setViewportSize(viewport);
+    await page.goto(`/?workspaceId=default&sessionId=${session.id}`);
+    const card = page.locator('.messages .roundtable-synthesis[data-template="summary"]');
+    await expect(card).toHaveCount(1);
+    await expect(card.locator(".roundtable-template")).toHaveText("Research · Summary");
+    await expect(card.locator("header small")).toHaveText("2 actors · 8 points · 1 question");
+    // The question has no text, so it is a plain row rather than an empty expander.
+    await expect(card.locator(".roundtable-summary-static")).toContainText("Is waking per actor or per project?");
+    await expect(card.locator("details.roundtable-summary-detail")).toHaveCount(8);
+    // The plain row's title lines up with the titles of the expandable rows (after their chevron).
+    const titleLeft = async (selector: string) => (await card.locator(selector).first().boundingBox())!.x;
+    expect(Math.abs(await titleLeft(".roundtable-summary-static .roundtable-summary-title") - await titleLeft("summary .roundtable-summary-title"))).toBeLessThan(1.5);
+    await expect.poll(() => card.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    // Only the unreadable reply leaves its raw fenced JSON in the list; the recovered one is shown as the card.
+    await expect(page.locator(".messages code.language-json")).toHaveCount(1);
+    const progress = page.locator('.messages .roundtable-turn[aria-label="Round table progress"]');
+    await expect(progress).toHaveCount(1);
+    await expect(progress.locator(".roundtable-note")).toHaveText("The host's conclusion could not be formatted, so its raw response is shown below.");
+    const reviewCard = page.locator('.messages .roundtable-synthesis[data-template="review"]');
+    const findings = reviewCard.locator(".review-finding");
+    await expect(reviewCard.getByRole("region", { name: "Code review report" })).toHaveCount(1);
+    await expect(reviewCard.getByRole("heading", { name: "Code review", exact: true })).toBeVisible();
+    await expect(reviewCard.locator(".review-agreement")).toHaveText(["Consensus", "Disagreement", "Partial", "Partial"]);
+    await expect(findings.locator("summary .review-reporter-count")).toHaveText(["2/2 reported", "2/2 reported", "1/2 reported", "1/2 reported"]);
+    await expect(findings.nth(1).locator("summary .review-reporter-tag")).toHaveText(["AstraXH", "OpusXH"]);
+    await expect(findings.nth(2).locator("summary .review-reporter-tag")).toHaveText(["AstraXH"]);
+    await reviewCard.getByRole("combobox", { name: "Sort by" }).selectOption("id");
+    await expect(reviewCard.locator(".review-finding-id")).toHaveText(["F2", "F3", "F4", "F10"]);
+    await reviewCard.getByRole("combobox", { name: "Agreement" }).selectOption("disagreement");
+    await expect(findings).toHaveCount(1);
+    await findings.locator("summary").press("Enter");
+    const comparison = findings.getByRole("table", { name: "Reviewer positions" });
+    await expect(comparison.getByRole("columnheader")).toHaveText(["Assessment", "AstraXH", "OpusXH"]);
+    const proposedAction = comparison.getByRole("row", { name: /Proposed action.*Recorded dissent/ });
+    await expect(proposedAction.getByRole("cell").first()).toContainText("Not rated");
+    await expect(proposedAction.getByRole("cell").first()).toContainText("Verify the restored draft");
+    await expect(comparison.getByRole("row", { name: /Scenario reach.*Ratings differ/ }).locator("strong")).toHaveText(["General use", "Edge case"]);
+    await expect(comparison.getByRole("row", { name: /Workflow/ }).getByRole("cell").first()).toHaveText("Not recorded");
+    await expect(comparison.getByRole("row", { name: /Position.*Views differ/ }).getByRole("cell")).toHaveText(["The draft restores after a reload.", "The draft is gone after a reload."]);
+    await reviewCard.getByRole("combobox", { name: "Agreement" }).selectOption("partial");
+    await expect(findings).toHaveCount(2);
+    await findings.first().locator("summary").click();
+    await expect(findings.first().getByText("No position recorded for OpusXH.")).toBeVisible();
+    await reviewCard.getByRole("combobox", { name: "Action", exact: true }).selectOption("track");
+    await expect(findings).toHaveCount(1);
+    await findings.locator("summary").click();
+    await expect(findings.getByText("No position recorded for AstraXH.")).toBeVisible();
+    await reviewCard.getByRole("combobox", { name: "Action", exact: true }).selectOption("");
+    await reviewCard.getByRole("combobox", { name: "Agreement" }).selectOption("consensus");
+    await expect(findings).toHaveCount(1);
+    await findings.locator("summary").click();
+    await expect(findings.getByText("Confirmed when returning to the first session.")).toBeVisible();
+    await expect(findings.locator(".review-missing-reviewers")).toHaveCount(0);
+    await reviewCard.getByRole("button", { name: "Clear filters" }).click();
+    await expect(findings).toHaveCount(4);
+    await expect(reviewCard.getByRole("button", { name: "All 4" })).toBeFocused();
+    await reviewCard.getByRole("button", { name: "Context", exact: true }).click();
+    const context = page.getByRole("dialog", { name: "Round table context" });
+    await expect(context).toContainText("Review scope includes local session storage.");
+    await page.keyboard.press("Escape");
+    await expect(context).toHaveCount(0);
+    await reviewCard.getByText("Actor responses (3)", { exact: true }).click();
+    await reviewCard.locator(".roundtable-answer > summary").first().click();
+    await expect(reviewCard.getByText("AstraXH answer", { exact: true })).toBeVisible();
+    await expect(reviewCard.getByRole("button", { name: "Next round", exact: true })).toBeEnabled();
+    await expect.poll(() => reviewCard.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    await expect.poll(() => page.locator(".messages-pane > .messages").evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    await card.screenshot({ path: `/private/tmp/threadex-roundtable-recovered-${viewport.width}.png` });
+  }
+});
+
+test("workspace-chat renders a recovered round table in both the group chat card and right session panel while keeping ordinary JSON blocks", async ({ page, request }) => {
+  const session = scenarioSessions.switchAlpha;
+  await selectSession(request, session.id);
+  const baseline = await (await request.get(`${apiBaseUrl}/api/sessions/${session.id}/snapshot`)).json();
+  const actors = ["AstraXH", "OpusXH", "NeonXH"].map(name => ({ id: name, name, model: DEFAULT_MODEL, effort: "high", systemPrompt: "" }));
+  const reply = {
+    taskType: "research", template: "summary",
+    overview: "三位 actor 都支持將 actor 自主化拆成顯式 Schedule 同自主 Wake 兩條線。",
+    sections: [
+      { title: "整體架構同授權邊界", items: Array.from({ length: 6 }, (_, index) => ({
+        title: `建議 ${index + 1}：分開授權邊界與 \`src/server/domainActorModelSelection.ts\``,
+        text: `- 細節 ${index + 1}：\`schedule:<id>:<occurrenceAt>\` 避免重啟重複派工。${"長內容捲動檢查 ".repeat(24)}`,
+        actors: ["AstraXH", "OpusXH", "NeonXH"]
+      })) },
+      { title: "未決問題", kind: "questions", items: [
+        { title: "喚醒粒度係 per-actor 定 per-project？", text: "", actors: ["NeonXH"] },
+        { title: "Budget 用咩單位計？", text: "候選有 token、金額、quota 百分比。", actors: ["OpusXH", "NeonXH"] }
+      ] },
+      { title: "核實範圍", kind: "scope", items: [
+        { title: "AstraXH 只讀咗少量檔案，冇改 code，冇跑測試。", text: "讀過 `src/server/workspaceManager.ts`。", actors: ["AstraXH"] }
+      ] }
+    ]
+  };
+  const fenced = "```json\n" + JSON.stringify(reply) + "\n```";
+  const ordinaryJson = "普通設定範例：\n```json\n{\"mode\":\"schedule\",\"limit\":3}\n```";
+  const round: RoundtableRound = {
+    turnId: "rt_workspace_chat", sessionId: session.id, prompt: "討論 actor 自主化", revision: 5,
+    created: new Date().toISOString(), status: "done", context: "", summarizerModel: DEFAULT_MODEL,
+    hostModel: DEFAULT_MODEL, hostEffort: "high",
+    answers: actors.map(actor => ({ actor, text: `${actor.name} answer`, status: "done", error: null })),
+    summary: fenced, synthesis: null, error: null, tokenIn: 0, tokenOut: 0
+  };
+  const sessionSnapshot = () => ({
+    ...baseline,
+    turns: [
+      ...baseline.turns,
+      { id: round.turnId, sessionId: session.id, userInput: round.prompt, agentResponse: round.summary, status: "done",
+        created: new Date().toISOString(), tokenIn: 0, tokenOut: 0, runnerPid: null, runnerLogPath: null, pendingReason: null,
+        requestMetadata: { roundtable: true }, liveItems: [], developerInstructions: [], steerMessages: [] },
+      { id: "turn_plain_json", sessionId: session.id, userInput: "顯示普通 JSON", agentResponse: ordinaryJson, status: "done",
+        created: new Date(Date.now() + 1000).toISOString(), tokenIn: 0, tokenOut: 0, runnerPid: null, runnerLogPath: null, pendingReason: null,
+        liveItems: [], developerInstructions: [], steerMessages: [] }
+    ]
+  });
+  const roomLink = {
+    requestId: "req_ws_rt", workspaceId: "default", sessionId: session.id, turnId: round.turnId,
+    title: "討論 actor 自主化", prompt: round.prompt, contextSummary: "", actorNames: actors.map(actor => actor.name),
+    sourceRoundId: null, created: new Date().toISOString()
+  };
+  await page.route("**/api/roundtable/sessions/*", route => route.fulfill({ json: { rounds: [round] } }));
+  await page.route(`**/api/sessions/${session.id}/snapshot*`, route => route.fulfill({ json: sessionSnapshot() }));
+  await page.route("**/api/workspace/snapshot*", async route => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    if (payload.activeSessionId === session.id && payload.activeSession) payload.activeSession = sessionSnapshot();
+    await route.fulfill({ response, json: payload });
+  });
+  await page.route("**/api/sessions/switch", route => route.fulfill({ json: sessionSnapshot() }));
+  await page.route("**/api/domain-actors/default/room*", route => route.fulfill({ json: {
+    workspaceId: "default", revision: 1, actors: [], rounds: [], workItems: [], events: [], memoryErrors: [], blockers: [],
+    roundtables: [roomLink]
+  } }));
+  await page.route("**/api/domain-actors/default/roundtables*", route => route.fulfill({ json: {
+    roundtables: [{ ...roomLink, state: "done", rounds: 1, conclusion: reply.overview, error: null }]
+  } }));
+
+  for (const [index, viewport] of [{ width: 1280, height: 860 }, { width: 900, height: 800 }, { width: 390, height: 800 }].entries()) {
+    await page.setViewportSize(viewport);
+    if (index === 0) await page.goto(`/?workspaceId=default&sessionId=${session.id}#view=workspace-chat`);
+    else await page.reload();
+    if (viewport.width >= 768) {
+      const linkCard = page.locator("#manager-conversation button.actor-roundtable-card");
+      await expect(linkCard).toContainText("三位 actor 都支持將 actor 自主化拆成顯式 Schedule 同自主 Wake 兩條線。");
+      await expect(linkCard).not.toContainText("taskType");
+    }
+    const rightPanel = page.locator("#manager-details");
+    const card = rightPanel.locator('.messages .roundtable-synthesis[data-template="summary"]');
+    await expect(card).toHaveCount(1);
+    await expect(card.locator(".roundtable-template")).toHaveText("Research · Summary");
+    await expect(card.locator("header small")).toHaveText("3 actors · 6 points · 2 questions");
+    await expect(card.locator(".roundtable-summary-static")).toContainText("喚醒粒度係 per-actor 定 per-project？");
+    // Expand all and verify vertical scrollability plus zero horizontal overflow in narrow right panels.
+    const expandButton = card.getByRole("button", { name: "Expand all", exact: true });
+    if (await expandButton.count()) await expandButton.click();
+    await expect(card.locator(".roundtable-summary-detail").first()).toHaveJSProperty("open", true);
+    await expect.poll(() => card.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    const messagesPane = rightPanel.locator(".messages-pane > .messages");
+    await expect.poll(() => messagesPane.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    await expect.poll(() => messagesPane.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
+    // Ordinary non-roundtable JSON code blocks remain untouched.
+    await expect(rightPanel.locator(".messages code.language-json")).toHaveCount(1);
+    await expect(rightPanel.locator(".messages code.language-json")).toContainText('"mode":"schedule"');
+    await card.getByRole("button", { name: "Collapse all", exact: true }).click();
+    await expect(card.locator(".roundtable-summary-detail").first()).toHaveJSProperty("open", false);
+  }
 });

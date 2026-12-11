@@ -11,7 +11,16 @@ import { UserInputRequestCard } from "./UserInputRequestCard";
 import { IntentApprovalCard } from "./IntentApprovalCard";
 import { INTENT_APPROVAL_METHOD } from "../intentApproval";
 import { USER_INPUT_METHOD } from "../userInputRequest";
-import { useRef } from "react";
+import { createContext, useContext, useRef } from "react";
+import { MarkdownContent } from "./MarkdownContent";
+import { isMarkdownFilePath } from "./markdownUrls";
+import {
+    ROOT_SUBAGENT_NESTING,
+    extractSubagentPath,
+    isNonExpandableSubagentReference
+} from "./subagentTranscript";
+
+export const SubagentNestingContext = createContext(ROOT_SUBAGENT_NESTING);
 export function ServerPrefixPanel(ctx, { block }) {
     const { ChevronRight, FileText, ListChecks, TerminalSquare, _jsx, _jsxs } = ctx;
     const Icon = block.kind === "startup" ? TerminalSquare : block.kind === "todo" ? ListChecks : FileText;
@@ -123,12 +132,12 @@ export function TurnChangeList(ctx, { changes, sessionId, turnId }) {
         result.deletions += stats.deletions;
         return result;
     }, { additions: 0, deletions: 0 });
-    return (_jsxs("section", { className: "turn-changes", "aria-label": "Changes made", children: [_jsxs("div", { className: "turn-changes-header", children: [_jsx(FileEditIcon, { "aria-hidden": "true" }), _jsx("span", { children: "Changes" }), _jsxs("span", { className: "turn-changes-count", children: [changes.length, " ", changes.length === 1 ? "file" : "files"] }), _jsxs("span", { className: "turn-changes-line-totals", "aria-label": `${totals.additions} lines added, ${totals.deletions} lines deleted`, children: [_jsxs("span", { "data-tone": "add", children: ["+", totals.additions] }), _jsxs("span", { "data-tone": "delete", children: ["−", totals.deletions] })] }), sessionId && _jsxs("button", { className: "turn-changes-export", type: "button", onClick: () => openProjectFiles({ sessionId, turnId, changes }), title: "Open this turn as a source-level review session in Web VS Code", children: [_jsx(Folder, { "aria-hidden": "true" }), "Review in VS Code"] })] }), _jsx(FileChangeList, { changes: changes })] }));
+    return (_jsxs("section", { className: "turn-changes", "aria-label": "Changes made", children: [_jsxs("div", { className: "turn-changes-header", children: [_jsx(FileEditIcon, { "aria-hidden": "true" }), _jsx("span", { children: "Changes" }), _jsxs("span", { className: "turn-changes-count", children: [changes.length, " ", changes.length === 1 ? "file" : "files"] }), _jsxs("span", { className: "turn-changes-line-totals", "aria-label": `${totals.additions} lines added, ${totals.deletions} lines deleted`, children: [_jsxs("span", { "data-tone": "add", children: ["+", totals.additions] }), _jsxs("span", { "data-tone": "delete", children: ["−", totals.deletions] })] }), sessionId && _jsxs("button", { className: "turn-changes-export", type: "button", onClick: () => openProjectFiles({ sessionId, turnId, changes }), title: "Open this turn as a source-level review session in Web VS Code", children: [_jsx(Folder, { "aria-hidden": "true" }), "Review in VS Code"] })] }), _jsx(FileChangeList, { changes: changes, sessionId: sessionId })] }));
 
 }
 
-export function FileChangeList(ctx, { changes }) {
-    const { Copy, FileEditIcon, FileChangeDiffPopup, _Fragment, _jsx, _jsxs, compactFilePath, fileChangeTone, useState } = ctx;
+export function FileChangeList(ctx, { changes, sessionId = null }) {
+    const { Copy, FileEditIcon, FileChangeDiffPopup, RevealInFileManagerButton, _Fragment, _jsx, _jsxs, compactFilePath, fileChangeTone, useState } = ctx;
     const [selectedFileChange, setSelectedFileChange] = useState(null);
     const [copiedPath, setCopiedPath] = useState(null);
     return (_jsxs(_Fragment, { children: [_jsx("ul", { className: "file-change-list", children: changes.map((change) => {
@@ -141,7 +150,7 @@ export function FileChangeList(ctx, { changes }) {
             } catch {
                 setCopiedPath(null);
             }
-        }, children: _jsx(Copy, { "aria-hidden": "true" }) })] }, `${change.kind}:${change.path}`));
+        }, children: _jsx(Copy, { "aria-hidden": "true" }) }), _jsx(RevealInFileManagerButton, { sessionId: sessionId, path: change.path })] }, `${change.kind}:${change.path}`));
     }) }), selectedFileChange && _jsx(FileChangeDiffPopup, { change: selectedFileChange, onClose: () => setSelectedFileChange(null) })] }));
 
 }
@@ -166,7 +175,7 @@ export function LiveEvent(ctx, { item, sessionId }) {
         return (_jsxs("section", { className: "live-item live-item-message", children: [_jsxs("div", { className: "live-item-header", children: [_jsx(MessageSquare, { "aria-hidden": "true" }), _jsx("span", { children: "Message" })] }), item.text && _jsx(MarkdownContent, { children: item.text })] }));
     }
     if (item.itemType === "approval") {
-        return _jsx(ApprovalEvent, { item: item });
+        return _jsx(ApprovalEvent, { item: item, timeline: true });
     }
     if (item.itemType === "reasoning") {
         const statusUpdateText = item.text.trim();
@@ -175,14 +184,14 @@ export function LiveEvent(ctx, { item, sessionId }) {
     if (item.itemType === "command_execution") {
         const patchFileChangeItem = fileChangeItemFromPatchCommand(item);
         if (patchFileChangeItem) {
-            return _jsx(FileChangeEvent, { item: patchFileChangeItem });
+            return _jsx(FileChangeEvent, { item: patchFileChangeItem, sessionId: sessionId });
         }
         const status = commandStatus(item);
         const hasOutput = item.aggregatedOutput.trim().length > 0;
         return (_jsx(DeferredDetails, { className: `command-card ${status.tone}`, summary: _jsxs("summary", { className: "command-row", children: [_jsx(ChevronRight, { className: "command-chevron", "aria-hidden": "true" }), _jsx("code", { className: "command-label", children: item.command || "(command)" }), _jsx("span", { className: "command-status", children: status.label })] }), children: _jsxs("div", { className: "command-output-wrap", children: [_jsx("div", { className: "command-full-command", children: _jsx("code", { children: item.command || "(command)" }) }), _jsx("pre", { className: "command-output", children: hasOutput ? item.aggregatedOutput : "(no output yet)" })] }) }));
     }
     if (item.itemType === "file_change") {
-        return _jsx(FileChangeEvent, { item: item });
+        return _jsx(FileChangeEvent, { item: item, sessionId: sessionId });
     }
     if (item.itemType === "web_search") {
         return (_jsx("section", { className: "live-item", children: _jsxs("div", { className: "live-item-header", children: [_jsx(Loader2, { className: item.eventType === "item.completed" ? undefined : "spin", "aria-hidden": "true" }), _jsx("span", { children: "Searching" }), _jsx("code", { children: item.query })] }) }));
@@ -204,7 +213,7 @@ export function LiveEvent(ctx, { item, sessionId }) {
 }
 
 export function StructuredCommentEvent(ctx, { item, activities = [], id, sessionId }) {
-    const { ChevronRight, DeferredDetails, FileEditIcon, LiveEvent, MarkdownContent, Search, TerminalSquare, _jsx, _jsxs, commentaryActivityCounts, commentaryTypeForActivities, structuredCommentIcon, structuredCommentType } = ctx;
+    const { ChevronRight, DeferredDetails, FileEditIcon, LiveEvent, MarkdownContent, Search, TerminalSquare, _jsx, _jsxs, commentaryActivityCounts, commentaryItemTimestamp, commentaryTypeForActivities, formatMessageTimestamp, structuredCommentIcon, structuredCommentType } = ctx;
     const extracts = (item.comment.extracts ?? []).filter((extract) => !["trouble", "blocker", "error", "diagnosis"].includes(extract.type));
     if (extracts.length === 0 && activities.length === 0) return null;
     const displayExtracts = extracts.map((extract) => {
@@ -238,7 +247,9 @@ export function StructuredCommentEvent(ctx, { item, activities = [], id, session
     if (!expandable) {
         return (_jsx("section", { className: "live-item structured-comment structured-comment-static", "data-comment-type": primaryType, id: id, children: summary }));
     }
-    return (_jsxs(DeferredDetails, { className: "live-item structured-comment", "data-comment-type": primaryType, id: id, summary: _jsx("summary", { children: summary }), children: [showDetail && _jsx(MarkdownContent, { className: "structured-comment-detail", children: item.comment.detail }), activities.length > 0 && (_jsx("div", { className: "structured-comment-activity-details", children: activities.map((activity) => (_jsx(LiveEvent, { item: activity.item, sessionId: sessionId }, `${activity.groupType}:${activity.id}`))) }))] }));
+    const sentAt = commentaryItemTimestamp(item);
+    const sentAtLabel = sentAt ? formatMessageTimestamp(sentAt) : "";
+    return (_jsxs(DeferredDetails, { className: "live-item structured-comment", "data-comment-type": primaryType, id: id, summary: _jsx("summary", { children: summary }), children: [sentAtLabel && _jsxs("time", { className: "structured-comment-time", dateTime: sentAt, children: ["Sent ", sentAtLabel] }), showDetail && _jsx(MarkdownContent, { className: "structured-comment-detail", children: item.comment.detail }), activities.length > 0 && (_jsx("div", { className: "structured-comment-activity-details", children: activities.map((activity) => (_jsx(LiveEvent, { item: activity.item, sessionId: sessionId }, `${activity.groupType}:${activity.id}`))) }))] }));
 
 }
 
@@ -285,6 +296,7 @@ export function StatusUpdateIndicator(ctx, { text, spinning = true, completedIco
 export function SubagentEvent(ctx, { item, sessionId }) {
     const { ChevronRight, MarkdownContent, SubagentTranscript, UserPlus, _jsx, _jsxs, fetchSubagentTranscript, formatSubagentStatus, subagentNames, subagentStatusTone, useEffect, useRef, useState } = ctx;
     const currentActors = useCurrentDomainActors();
+    const nesting = useContext(SubagentNestingContext);
     const [transcripts, setTranscripts] = useState({});
     const requestedThreadIdsRef = useRef(new Set());
     const requestScopeRef = useRef("");
@@ -294,6 +306,13 @@ export function SubagentEvent(ctx, { item, sessionId }) {
     const names = subagentNames(item);
     const threadIds = [...new Set((item.receiverThreadIds ?? []).filter(Boolean))];
     const displayName = item.label?.trim() || names.find(Boolean) || "Subagent";
+    const targetAgentPath = extractSubagentPath({ label: item.label, agents: item.agents, activityUpdates });
+    const isNonExpandablePeer = isNonExpandableSubagentReference({
+        nesting,
+        targetAgentPath,
+        threadIds,
+        activityUpdates
+    });
     const loadedTranscripts = threadIds.flatMap((threadId) => transcripts[threadId]?.payload ? [transcripts[threadId].payload] : []);
     const allPrompts = [...new Set([
         ...activityUpdates.map((update) => update.prompt?.trim()),
@@ -441,18 +460,51 @@ export function SubagentEvent(ctx, { item, sessionId }) {
                 ...returnedMessages.map((message, index) => _jsx(MarkdownContent, { children: message }, `message:${index}`))
             ]
         }),
-        ...(canViewWork ? threadIds.map((threadId) => _jsx(SubagentTranscript, {
-            anchorPrefix: `${item.id}:${threadId}`,
-            onRetry: () => void loadTranscript(threadId, true),
-            sessionId,
-            state: transcripts[threadId] ?? { status: "loading", error: "", payload: null },
-            threadId
-        }, threadId)) : [])
+        ...(canViewWork ? threadIds.map((threadId) => {
+            const nextAncestorThreadIds = new Set(nesting.ancestorThreadIds);
+            if (item.originThreadId) nextAncestorThreadIds.add(item.originThreadId);
+            nextAncestorThreadIds.add(threadId);
+            return _jsx(SubagentNestingContext.Provider, {
+                value: {
+                    depth: nesting.depth + 1,
+                    currentAgentPath: targetAgentPath ?? nesting.currentAgentPath,
+                    ancestorThreadIds: nextAncestorThreadIds
+                },
+                children: _jsx(SubagentTranscript, {
+                    anchorPrefix: `${item.id}:${threadId}`,
+                    onRetry: () => void loadTranscript(threadId, true),
+                    sessionId,
+                    state: transcripts[threadId] ?? { status: "loading", error: "", payload: null },
+                    threadId
+                })
+            }, threadId);
+        }) : [])
     ].filter(Boolean);
     // Native actor children are named by their internal path (/root/actor_…); show the actor from its brief instead.
     const headerActor = actorContexts.map(actorContextIdentity).find(Boolean);
     const currentActor = headerActor && currentActors?.actors.find((actor) => actor.id === headerActor.id);
     const headerName = currentActor?.name ?? (headerActor ? headerActor.label : readableAgentName(displayName));
+    const headerContent = [
+        !isNonExpandablePeer && _jsx(ChevronRight, { className: "command-chevron", "aria-hidden": "true" }, "chevron"),
+        headerActor
+            ? _jsx("span", { className: "subagent-event-avatar", "aria-hidden": "true", children: currentActor?.avatar ? _jsx(ActorAvatar, { actor: currentActor, decorative: true }) : _jsx(BotAvatar, { seed: headerActor.id, character: headerActor.character }) }, "avatar")
+            : _jsx(UserPlus, { "aria-hidden": "true" }, "icon"),
+        _jsx("strong", { title: headerActor ? `${headerName} (${displayName})` : displayName, children: headerName }, "name"),
+        cardTone === "running" && activity && _jsx(SubagentActivityHeadline, { presentation: activity.presentation }, "activity-headline"),
+        _jsx("span", { className: "subagent-event-status", title: activity?.presentation.liveness, children: activityLabel ?? formatSubagentStatus(item.status) }, "status")
+    ].filter(Boolean);
+    if (isNonExpandablePeer) {
+        return _jsx("div", {
+            className: "subagent-event subagent-event-static",
+            "data-status": cardTone,
+            "data-non-expandable": "true",
+            ...(cardTone === "running" && activityTone ? { "data-activity": activityTone } : {}),
+            children: _jsx("div", {
+                className: "subagent-event-header",
+                children: headerContent
+            })
+        });
+    }
     return _jsxs("details", {
         className: "subagent-event",
         "data-status": cardTone,
@@ -464,17 +516,9 @@ export function SubagentEvent(ctx, { item, sessionId }) {
             }
         },
         children: [
-            _jsxs("summary", {
+            _jsx("summary", {
                 className: "subagent-event-header",
-                children: [
-                    _jsx(ChevronRight, { className: "command-chevron", "aria-hidden": "true" }),
-                    headerActor
-                        ? _jsx("span", { className: "subagent-event-avatar", "aria-hidden": "true", children: currentActor?.avatar ? _jsx(ActorAvatar, { actor: currentActor, decorative: true }) : _jsx(BotAvatar, { seed: headerActor.id, character: headerActor.character }) })
-                        : _jsx(UserPlus, { "aria-hidden": "true" }),
-                    _jsx("strong", { title: headerActor ? `${headerName} (${displayName})` : displayName, children: headerName }),
-                    cardTone === "running" && activity && _jsx(SubagentActivityHeadline, { presentation: activity.presentation }),
-                    _jsx("span", { className: "subagent-event-status", title: activity?.presentation.liveness, children: activityLabel ?? formatSubagentStatus(item.status) })
-                ]
+                children: headerContent
             }),
             _jsx("div", { className: "subagent-event-body", children: details })
         ]
@@ -589,15 +633,15 @@ export function subagentStatusTone(ctx, status) {
 
 }
 
-export function FileChangeEvent(ctx, { item }) {
+export function FileChangeEvent(ctx, { item, sessionId = null }) {
     const { ChevronRight, FileChangeList, _Fragment, _jsx, _jsxs, summarizeFileChangeItem } = ctx;
     const summary = summarizeFileChangeItem(item);
-    return (_jsx(_Fragment, { children: _jsxs("details", { className: "file-change-card", open: true, children: [_jsxs("summary", { className: "file-change-row", children: [_jsx(ChevronRight, { className: "command-chevron", "aria-hidden": "true" }), _jsx("span", { className: "file-change-summary-label", children: summary.label }), _jsx("span", { className: "file-change-summary-status", children: summary.status })] }), _jsx("div", { className: "file-change-panel", children: _jsx(FileChangeList, { changes: item.changes }) })] }) }));
+    return (_jsx(_Fragment, { children: _jsxs("details", { className: "file-change-card", open: true, children: [_jsxs("summary", { className: "file-change-row", children: [_jsx(ChevronRight, { className: "command-chevron", "aria-hidden": "true" }), _jsx("span", { className: "file-change-summary-label", children: summary.label }), _jsx("span", { className: "file-change-summary-status", children: summary.status })] }), _jsx("div", { className: "file-change-panel", children: _jsx(FileChangeList, { changes: item.changes, sessionId: sessionId }) })] }) }));
 
 }
 
-export function ApprovalEvent(ctx, { item, onDecisionSubmitted, compact = false }) {
-    if (item.method === INTENT_APPROVAL_METHOD) return ctx._jsx(IntentApprovalCard, { item, onDecisionSubmitted });
+export function ApprovalEvent(ctx, { item, onDecisionSubmitted, compact = false, timeline = false }) {
+    if (item.method === INTENT_APPROVAL_METHOD) return ctx._jsx(IntentApprovalCard, { item, onDecisionSubmitted, collapsible: timeline });
     if (item.method === USER_INPUT_METHOD) return ctx._jsx(UserInputRequestCard, { item, onDecisionSubmitted });
     const { FileEditIcon, TerminalSquare, _jsx, _jsxs, approvalAvailableDecisions, approvalDecisionLabel, readRecord, readStringField, summarizeCommand, useState } = ctx;
     const [submittingDecision, setSubmittingDecision] = useState(null);
@@ -674,6 +718,8 @@ export function FileChangeDiffPopup(ctx, { change, onClose }) {
     const [historicalChange, setHistoricalChange] = useState(null);
     const [previewError, setPreviewError] = useState(null);
     const [previewLoading, setPreviewLoading] = useState(false);
+    const [markdownView, setMarkdownView] = useState("code");
+    useEffect(() => setMarkdownView("code"), [change.path]);
     const previewChange = useMemo(() => historicalChange ?? (previewText === null || hasChangeText(change) ? change : { ...change, after: previewText }), [change, previewText, historicalChange]);
     const textPair = useMemo(() => buildDiffTextPair(previewChange), [previewChange]);
     const fileName = getFileName(change.path);
@@ -723,7 +769,24 @@ export function FileChangeDiffPopup(ctx, { change, onClose }) {
         window.addEventListener("keydown", closeOnEscape);
         return () => window.removeEventListener("keydown", closeOnEscape);
     }, [onClose]);
-    return (_jsx("div", { className: "file-diff-backdrop", role: "presentation", onMouseDown: onClose, children: _jsxs("section", { className: "file-diff-popup", role: "dialog", "aria-modal": "true", "aria-label": `Diff for ${fileName}`, onMouseDown: (event) => event.stopPropagation(), children: [_jsxs("header", { className: "file-diff-header", children: [_jsxs("div", { className: "file-diff-title", children: [_jsx("span", { className: "file-change-badge", "data-operation": fileChangeTone(change.kind), children: fileChangeLabel(change.kind) }), _jsxs("div", { children: [_jsx("strong", { children: fileName }), _jsx("code", { children: change.path })] })] }), _jsx("button", { className: "icon-button", type: "button", onClick: onClose, "aria-label": "Close diff", children: _jsx(X, { "aria-hidden": "true" }) })] }), textPair ? (_jsx(MonacoDiffEditor, { before: textPair.before, after: textPair.after, filePath: change.path, activeAnnotation: annotationComposer?.activeAnnotation, workspaceId: annotationComposer?.workspaceId, sessionUrl: annotationComposer?.sessionUrl, onAsk: annotationComposer?.askAboutFileAnnotation, onRemoveAnnotation: () => annotationComposer?.removeFileAnnotation(change.path) })) : (_jsx("div", { className: "file-diff-state", children: previewLoading ? "Loading file…" : previewError ?? "No comparable text was included for this file change." }))] }) }));
+    return <div className="file-diff-backdrop" role="presentation" onMouseDown={onClose}>
+      <section className="file-diff-popup" role="dialog" aria-modal="true" aria-label={`Diff for ${fileName}`} onMouseDown={event => event.stopPropagation()}>
+        <header className="file-diff-header">
+          <div className="file-diff-title"><span className="file-change-badge" data-operation={fileChangeTone(change.kind)}>{fileChangeLabel(change.kind)}</span><div><strong>{fileName}</strong><code>{change.path}</code></div></div>
+          <div className="file-diff-actions">
+            {textPair && isMarkdownFilePath(change.path) && <div className="file-diff-view-toggle" role="group" aria-label="Markdown view">
+              <button type="button" aria-pressed={markdownView === "code"} onClick={() => setMarkdownView("code")}>Code</button>
+              <button type="button" aria-pressed={markdownView === "rendered"} onClick={() => setMarkdownView("rendered")}>Rendered</button>
+            </div>}
+            <button className="icon-button" type="button" onClick={onClose} aria-label="Close diff"><X aria-hidden="true" /></button>
+          </div>
+        </header>
+        {textPair ? isMarkdownFilePath(change.path) && markdownView === "rendered" ? <div className="file-diff-rendered-columns">
+          <section aria-label="Before"><strong>Before</strong><MarkdownContent sourcePath={change.path}>{textPair.before}</MarkdownContent></section>
+          <section aria-label="After"><strong>After</strong><MarkdownContent sourcePath={change.path}>{textPair.after}</MarkdownContent></section>
+        </div> : <MonacoDiffEditor before={textPair.before} after={textPair.after} filePath={change.path} activeAnnotation={annotationComposer?.activeAnnotation} workspaceId={annotationComposer?.workspaceId} sessionUrl={annotationComposer?.sessionUrl} onAsk={annotationComposer?.askAboutFileAnnotation} onRemoveAnnotation={() => annotationComposer?.removeFileAnnotation(change.path)} /> : <div className="file-diff-state">{previewLoading ? "Loading file…" : previewError ?? "No comparable text was included for this file change."}</div>}
+      </section>
+    </div>;
 
 }
 

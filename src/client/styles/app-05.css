@@ -72,6 +72,21 @@
   margin-bottom: 0;
 }
 
+.markdown-visualization {
+  display: block;
+  width: 100%;
+  max-width: 768px;
+  height: 480px;
+  margin: 0 0 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.markdown-visualization-wide {
+  max-width: 1024px;
+}
+
 .markdown-content p,
 .markdown-content ul,
 .markdown-content ol,
@@ -226,7 +241,7 @@
   border-radius: 8px;
   background: #18181b;
   color: #f4f4f5;
-  font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  font-family: "OpenMono Nerd", "SFMono-Regular", Consolas, monospace;
   font-size: 13px;
   line-height: 1.55;
   white-space: pre;
@@ -236,6 +251,7 @@
   padding: 0;
   background: transparent;
   color: inherit;
+  font-family: inherit;
   font-size: inherit;
 }
 
@@ -259,6 +275,12 @@
   background: #f8fafc;
   color: #334155;
   font-weight: 700;
+}
+
+/* Message tables can wrap within the available conversation width. */
+.messages .markdown-content td {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .markdown-mermaid {

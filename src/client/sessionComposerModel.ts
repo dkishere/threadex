@@ -20,14 +20,21 @@ export function inheritSessionComposerModel(
     inherited: {
       model: turn.model || fallback.model,
       effort: (turn.reasoningEffort || fallback.effort) as ComposerGearProfile["effort"],
-      fastMode: turn.requestedServiceTier ? turn.requestedServiceTier === "fast" : fallback.fastMode === true
+      fastMode: turn.requestedServiceTier ? turn.requestedServiceTier === "fast" : undefined
     },
     override: previous?.sessionId === sessionId && previous.viewKey === viewKey ? previous.override : null
   };
 }
 
-export function effectiveSessionComposerModel(state: SessionComposerModel | null, fallback: ComposerGearProfile): ComposerGearProfile {
-  return state?.override ? state.override.gears[state.override.activeGearIndex] ?? state.inherited : state?.inherited ?? fallback;
+export function effectiveSessionComposerModel(
+  state: SessionComposerModel | null,
+  fallback: ComposerGearProfile,
+  fastModeOverride?: boolean
+): ComposerGearProfile {
+  const overrideGear = state?.override?.gears[state.override.activeGearIndex];
+  const selectedGear = overrideGear ?? state?.inherited ?? fallback;
+  const fastMode = fastModeOverride ?? state?.inherited.fastMode ?? overrideGear?.fastMode ?? fallback.fastMode;
+  return fastMode === selectedGear.fastMode ? selectedGear : { ...selectedGear, fastMode };
 }
 
 /** Releasing the inherited lock means the user does not want the last turn's

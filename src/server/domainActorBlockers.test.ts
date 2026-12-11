@@ -520,6 +520,26 @@ test("an unresolvable owner escalates to every actor until the user resolves it"
   await assert.rejects(t.service.userBlockerAction({ workspaceId: "ws", blockerId: blocker.id, action: "bogus" }), /Choose a blocker action/);
 });
 
+test("an owner dismisses an escalated blocker that is not real: reason required, only owner or executor, announced and withdrawn", async () => {
+  const t = await started({ proposeBlockerSolution: async () => ({ unresolvable: "Needs a user decision" }) });
+  await t.emit("runner.error", { message: "pending item misread as a blocker" });
+  await t.service.settled();
+  const [blocker] = await t.blockers();
+  assert.equal(blocker.status, "escalated");
+  const dismiss = (actorId: string, text?: string) => t.service.updateBlocker({ workspaceId: "ws", blockerId: blocker.id, actorId, action: "dismiss", text });
+  await assert.rejects(dismiss("b", "not a blocker"), /Only the blocker's owner or executor/);
+  await assert.rejects(dismiss("a"), /dismiss reason is required/);
+  assert.equal((await t.blockers())[0].status, "escalated", "a rejected dismissal changes nothing");
+  const dismissed = await dismiss("a", "The task only left the decision to the user; nothing blocks it");
+  assert.equal(dismissed.status, "dismissed");
+  assert.deepEqual(dismissed.history.at(-1)!.by, "a");
+  assert.match(dismissed.history.at(-1)!.note!, /^Dismissed as not a real blocker: The task only left the decision/);
+  const room = await t.service.getRoom("ws");
+  assert.ok(room.blockerNotices?.some(notice => notice.kind === "dismissed" && notice.blockerId === blocker.id && /nothing blocks it/.test(notice.text)));
+  assert.deepEqual((await t.service.blockerContext("ws", "b")).escalatedBlockers, [], "a dismissed escalation is withdrawn from every actor");
+  await assert.rejects(dismiss("a", "again"), /already closed/);
+});
+
 test("an overdue blocker without a proposal escalates lazily on read, but waits never do", async () => {
   const t = await started({ blockerProposalTimeoutMs: 1000, proposeBlockerSolution: () => new Promise(() => {}) });
   await t.emit("runner.error", { message: "stuck" });

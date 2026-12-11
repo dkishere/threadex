@@ -5,7 +5,7 @@ const endpoint = "/api/settings/global-agent-tools";
 const defaultRedactedValue = "********";
 const serverNamePattern = /^[A-Za-z0-9_-]{1,64}$/;
 
-export type GlobalAgentProvider = "codex" | "claude";
+export type GlobalAgentProvider = "codex" | "claude" | "agy" | "kiro";
 
 export type GlobalMcpServerConfig =
   | { name: string; transport: "stdio"; enabled: boolean; providers: GlobalAgentProvider[]; command: string; args: string[]; env: Record<string, string> }
@@ -94,7 +94,7 @@ function ProviderCheckboxes({ providers, availableProviders, disabled, onChange 
     {availableProviders.map(provider => <label key={provider}>
       <input type="checkbox" checked={providers.includes(provider)} disabled={disabled}
         onChange={event => onChange(event.target.checked ? [...providers, provider] : providers.filter(existing => existing !== provider))} />
-      {provider === "codex" ? "Codex" : "Claude"}
+      {provider === "codex" ? "Codex" : provider === "claude" ? "Claude" : provider === "kiro" ? "Kiro" : "Antigravity"}
     </label>)}
   </span>;
 }
@@ -123,7 +123,7 @@ export function GlobalAgentToolsSettingsPanel() {
   const [serverDrafts, setServerDrafts] = useState<McpServerDraft[]>([]);
   const [skillDrafts, setSkillDrafts] = useState<SkillSourceDraft[]>([]);
   const [reservedNames, setReservedNames] = useState<string[]>([]);
-  const [availableProviders, setAvailableProviders] = useState<GlobalAgentProvider[]>(["codex", "claude"]);
+  const [availableProviders, setAvailableProviders] = useState<GlobalAgentProvider[]>(["codex", "claude", "agy", "kiro"]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");

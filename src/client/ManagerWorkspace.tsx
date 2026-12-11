@@ -19,6 +19,7 @@ type Props = {
   renderSession: (collapseButton: ReactNode) => ReactNode;
   resetKey: number;
   selectedSessionId?: string | null;
+  revealSideChatRequest?: { sessionId: string; sequence: number } | null;
   /** Project group chat shown on the left: a project ID or "unassigned". */
   chatKey?: string;
   chatName?: string;
@@ -26,7 +27,7 @@ type Props = {
   chatLoading?: boolean;
 };
 
-export function ManagerWorkspace({ workspaceId, approvalPolicy, dashboard, onOpenSession, onCloseSession, onOpenActor, renderSession, resetKey, selectedSessionId = null, chatKey, chatName, chatLoading = false }: Props) {
+export function ManagerWorkspace({ workspaceId, approvalPolicy, dashboard, onOpenSession, onCloseSession, onOpenActor, renderSession, resetKey, selectedSessionId = null, revealSideChatRequest, chatKey, chatName, chatLoading = false }: Props) {
   const [sessionId, setSessionId] = useState<string | null>(selectedSessionId);
   // A reloaded or shared group chat + session link shows that session first on a phone.
   const [mobilePanel, setMobilePanel] = useState(selectedSessionId ? "details" : "chat");
@@ -38,7 +39,15 @@ export function ManagerWorkspace({ workspaceId, approvalPolicy, dashboard, onOpe
   openSessionAction.current = onOpenSession;
   const opener = useRef<HTMLElement | null>(null);
   const dashboardHeader = useRef<HTMLElement>(null);
+  const handledSideChatRequest = useRef(0);
   useEffect(() => { setSessionId(selectedSessionId); }, [resetKey, selectedSessionId]);
+  useEffect(() => {
+    if (!revealSideChatRequest || revealSideChatRequest.sequence <= handledSideChatRequest.current) return;
+    handledSideChatRequest.current = revealSideChatRequest.sequence;
+    if (revealSideChatRequest.sessionId !== sessionId) return;
+    setExpanded(true);
+    setMobilePanel("details");
+  }, [revealSideChatRequest, sessionId]);
 
   function openSession(id: string) {
     if (!id.trim()) return;

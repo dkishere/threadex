@@ -244,6 +244,12 @@ export function createClaudeAccountRouter(input: {
     res.json({ account: refreshed });
   }));
 
+  router.post("/api/claude-accounts/:id/usage", handle(async (req, res) => {
+    const account = await store.getClaudeAccount(String(req.params.id));
+    if (!account) return void res.status(404).json({ error: "Claude account not found." });
+    res.json({ account: account.loggedIn ? await refreshUsage(account) : account });
+  }));
+
   router.post("/api/claude-accounts/:id/rename", handle(async (req, res) => {
     const name = bodyString(req.body?.name);
     if (!name) return void res.status(400).json({ error: "Account name is required." });

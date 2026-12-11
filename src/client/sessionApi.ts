@@ -2,6 +2,7 @@ import type { GrillIssue, TurnGrill } from "../turnGrill";
 import type { RoundtableActor } from "../roundtable";
 import type { SideChatActor } from "../sideChatRoom";
 import { apiJson } from "./apiClient";
+import type { MessageAttachment } from "./appTypes";
 
 export type SessionSideChat = {
   id: string;
@@ -13,6 +14,7 @@ export type SessionSideChat = {
   roundId?: string | null;
   actor?: SideChatActor | null;
   replyToId?: string | null;
+  attachments?: MessageAttachment[];
 };
 
 export function turnGrillUrl(sessionId: string, turnId: string) {
@@ -48,7 +50,9 @@ export async function loadSideChats(sessionId: string, signal: AbortSignal) {
 export type SideChatJob = {
   id: string; roundId: string; actor: RoundtableActor | null; question: string;
   model: string; effort: string; replyToId?: string;
+  fastMode?: boolean;
   status: "running" | "error" | "stopped"; error?: string;
+  attachments?: MessageAttachment[];
 };
 export function loadSideChatState(sessionId: string, signal: AbortSignal) {
   return apiJson<{ sideChats: SessionSideChat[]; jobs?: SideChatJob[] }>(
@@ -62,7 +66,9 @@ export function controlSideChat(sessionId: string, jobId: string, action: "stop"
 export async function askSession(body: {
   requestId?: string;
   sessionId: string; question: string; model: string; modelReasoningEffort: string;
+  fastMode?: boolean;
   actor?: RoundtableActor | null; roundId?: string; replyToId?: string; participants?: string[];
+  attachments?: MessageAttachment[]; retryJobId?: string;
 }) {
   return apiJson<{ sideChat?: SessionSideChat; jobId?: string }>("/api/session-inspector/ask", { method: "POST", body: { ...body, async: true } });
 }

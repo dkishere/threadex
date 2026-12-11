@@ -3,7 +3,8 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
-import { parseSessionListSearchTerms, SessionStore } from "./sessionStore.js";
+import { AUTO_MODEL_ORDER } from "../modelCatalog";
+import { parseSessionListSearchTerms, SessionStore, toIlikeContainsPattern } from "./sessionStore.js";
 import { buildTurnGrillMidTurnInputs, userMidTurnMessages } from "./turnGrill.js";
 import { USER_INPUT_METHOD } from "../userInputRequest.js";
 
@@ -1044,6 +1045,27 @@ test("persists accepted steer messages for session snapshots", async () => {
   }
 });
 
+test("an aborted input stays closed on repeat registration without closing other questions", async () => {
+  const store = await createStore();
+  const request = { sessionId: "session-1", turnId: "turn-1", approvalId: "aborted" };
+  try {
+    await store.recordSessionTurnEvent({ ...request, eventName: "approval.requested",
+      payload: { approvalId: request.approvalId, method: USER_INPUT_METHOD } });
+    assert.equal(await store.hasResolvedUserInputRequest(request), false);
+
+    await store.recordSessionTurnEvent({ ...request, eventName: "approval.resolved",
+      payload: { approvalId: request.approvalId, method: USER_INPUT_METHOD, decision: "cancel" } });
+    assert.equal(await store.hasResolvedUserInputRequest(request), true);
+    assert.equal(await store.hasResolvedUserInputRequest({ ...request, approvalId: "still-pending" }), false);
+    assert.equal(await store.hasResolvedUserInputRequest({ ...request, turnId: "turn-2" }), false);
+    const [historicalQuestion] = (await store.listSessionApprovalLiveItems(request.sessionId))[request.turnId] as Record<string, unknown>[];
+    assert.equal(historicalQuestion.status, "resolved");
+    assert.equal(historicalQuestion.decision, "cancel");
+  } finally {
+    await store.close();
+  }
+});
+
 test("grill orders a QA answer after a manual steer made while the question was pending", async () => {
   const store = await createStore();
   const params = { questions: [{ id: "scope", header: "Scope", question: "Which endpoint?" }] };
@@ -1106,17 +1128,32 @@ test("only signed-in answers and user steers become the user's own mid-turn mess
       payload: { id: "user", content: "見唔到開task", source: "user" } });
     await store.recordSessionTurnEvent({ id: "steer:automation", turnId: "turn-1", sessionId: "session-1", eventName: "steer",
       payload: { id: "automation", content: "Automation update", source: "automation" } });
+    await store.recordSessionTurnEvent({ id: "steer:side-chat", turnId: "turn-1", sessionId: "session-1", eventName: "steer",
+      payload: { id: "side-chat", content: "Side chat redirect", source: "automation", origin: "side-chat" } });
     await store.recordSessionTurnEvent({ id: "steer.accepted:legacy", turnId: "turn-1", sessionId: "session-1", eventName: "steer.accepted",
       payload: { commandId: "legacy", message: "System blocker instruction" } });
 
-    const [approvalsByTurn, steersByTurn] = await Promise.all([
-      store.listSessionApprovalLiveItems("session-1"), store.listSessionSteerMessages("session-1")
+    const [approvalsByTurn, steersByTurn, visibleSteersByTurn] = await Promise.all([
+      store.listSessionApprovalLiveItems("session-1"),
+      store.listSessionSteerMessages("session-1"),
+      store.listSessionSteerMessages("session-1", undefined, { includeVisibleAutomation: true })
     ]);
     const approvals = approvalsByTurn["turn-1"] as Array<Record<string, unknown>>;
     assert.equal(approvals.find(item => item.approvalId === "user-qa")?.answeredByUser, true);
     assert.equal(approvals.find(item => item.approvalId === "agent-qa")?.answeredByUser, undefined);
     assert.equal(steersByTurn["turn-1"].find(steer => steer.id === "legacy")?.source, undefined);
-    assert.deepEqual(userMidTurnMessages(approvals, steersByTurn["turn-1"]).sort(),
+    assert.equal(steersByTurn["turn-1"].find(steer => steer.id === "side-chat"), undefined);
+    assert.deepEqual(visibleSteersByTurn["turn-1"].find(steer => steer.id === "side-chat"), {
+      id: "side-chat",
+      content: "Side chat redirect",
+      attachments: [],
+      forcePlan: false,
+      created: visibleSteersByTurn["turn-1"].find(steer => steer.id === "side-chat")?.created,
+      source: "automation",
+      origin: "side-chat"
+    });
+    assert.equal(visibleSteersByTurn["turn-1"].find(steer => steer.id === "automation"), undefined);
+    assert.deepEqual(userMidTurnMessages(approvals, visibleSteersByTurn["turn-1"]).sort(),
       ['Answer to "How to fix the backend?": Open a separate task', "見唔到開task"]);
   } finally {
     await store.close();
@@ -1307,6 +1344,26 @@ test("runner start time is retained and completed turns expose the runner-report
     assert.equal((await store.listSessionTurns("session-1"))[0]?.executionDurationMs, 311_296);
     assert.equal((await store.getSessionTurn("turn-1"))?.promptSuggestion, "Now add tests");
     assert.equal((await store.listSessionTurns("session-1"))[0]?.promptSuggestion, "Now add tests");
+  } finally {
+    await store.close();
+  }
+});
+
+test("session turn snapshots retain fast, standard and missing service tiers", async () => {
+  const store = await createStore();
+  try {
+    for (const tier of ["fast", "default"] as const) {
+      const turnId = `${tier}-turn`;
+      await store.recordSessionTurn({ id: turnId, sessionId: "session-1", userInput: tier,
+        agentResponse: "", tokenIn: 0, tokenOut: 0, status: "done" });
+      await store.recordSessionTurnEvent({ id: `${turnId}:requested-tier`, turnId, sessionId: "session-1",
+        eventName: "turn.service_tier_requested", payload: { serviceTier: tier } });
+    }
+    const turnsById = new Map((await store.listSessionTurns("session-1")).map(turn => [turn.id, turn]));
+    assert.equal(turnsById.get("fast-turn")?.requestedServiceTier, "fast");
+    assert.equal(turnsById.get("default-turn")?.requestedServiceTier, "default");
+    assert.ok(turnsById.has("turn-1"));
+    assert.equal(turnsById.get("turn-1")?.requestedServiceTier, undefined);
   } finally {
     await store.close();
   }
@@ -1987,6 +2044,78 @@ test("session list search parser supports mixed phrases and keywords", () => {
   assert.deepEqual(parseSessionListSearchTerms('"say \\"hello\\"" world'), ['say "hello"', "world"]);
 });
 
+test("search ILIKE escaping matches literal wildcards and preserves out-of-range pagination totals", async () => {
+  assert.equal(toIlikeContainsPattern("100%_a\\b"), "%100\\%\\_a\\\\b%");
+
+  const root = mkdtempSync(resolve(tmpdir(), "session-search-escape-test-"));
+  const store = new SessionStore(resolve(root, "threadex.postgres"));
+  await store.ready();
+  try {
+    await store.upsertSession({ id: "literal", title: "Progress 100%_ok\\done", workspaceId: "default" });
+    await store.recordSessionTurn({
+      id: "literal-turn",
+      sessionId: "literal",
+      userInput: "Check 100%_ok\\done output for foo_bar",
+      agentResponse: "Verified literal marker",
+      tokenIn: 0,
+      tokenOut: 0,
+      status: "done"
+    });
+    await store.upsertSession({ id: "non-literal", title: "Progress 100Xokdone", workspaceId: "default" });
+    await store.recordSessionTurn({
+      id: "non-literal-turn",
+      sessionId: "non-literal",
+      userInput: "Check 100Xokdone output for fooXbar",
+      agentResponse: "Different text",
+      tokenIn: 0,
+      tokenOut: 0,
+      status: "done"
+    });
+    await store.recordSessionTurnEvent({
+      id: "noise-event",
+      turnId: "non-literal-turn",
+      sessionId: "non-literal",
+      eventName: "codex",
+      payload: { rawNoise: "100%_ok\\done foo_bar" }
+    });
+
+    const listMatch = await store.listSessionsPage("default", 0, 20, "100%_ok\\done");
+    assert.deepEqual(listMatch.sessions.map((session) => session.id), ["literal"]);
+    assert.equal(listMatch.total, 1);
+    assert.equal(listMatch.hasMore, false);
+
+    const listOutOfRange = await store.listSessionsPage("default", 10, 20, "100%_ok\\done");
+    assert.deepEqual(listOutOfRange.sessions, []);
+    assert.equal(listOutOfRange.total, 1);
+    assert.equal(listOutOfRange.hasMore, false);
+
+    const inspectorMatch = await store.searchSessions({ workspaceId: "default", query: "100%_ok\\done", limit: 20 });
+    assert.equal(inspectorMatch.mode, "contains");
+    assert.deepEqual(inspectorMatch.results.map((row) => row.turn.id), ["literal-turn"]);
+    assert.equal(inspectorMatch.page.total, 1);
+    assert.equal(inspectorMatch.page.hasMore, false);
+
+    const inspectorOutOfRange = await store.searchSessions({
+      workspaceId: "default",
+      query: "100%_ok\\done",
+      limit: 20,
+      offset: 5
+    });
+    assert.deepEqual(inspectorOutOfRange.results, []);
+    assert.equal(inspectorOutOfRange.page.total, 1);
+    assert.equal(inspectorOutOfRange.page.hasMore, false);
+
+    const keywordMatch = await store.searchSessionsByKeywords({
+      workspaceId: "default",
+      keywords: ["foo_bar"],
+      limit: 20
+    });
+    assert.deepEqual(keywordMatch.results.map((candidate) => candidate.session.id), ["literal"]);
+  } finally {
+    await store.close();
+  }
+});
+
 test("session summary refresh does not move old sessions above newer activity", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "session-summary-sort-test-"));
   const store = new SessionStore(resolve(root, "threadex.postgres"));
@@ -2635,7 +2764,7 @@ test("auto model starts at Luna high, allows jumps, and rejects downgrades", asy
        model: "gpt-6-sol",
       effort: "xhigh"
     });
-     assert.equal(jumped.model, "gpt-6-sol");
+     assert.equal(jumped.model, AUTO_MODEL_ORDER[1]);
     assert.equal(jumped.effort, "xhigh");
     assert.equal(jumped.revision, 1);
 
@@ -2649,7 +2778,7 @@ test("auto model starts at Luna high, allows jumps, and rejects downgrades", asy
     );
 
     const astra = await store.upgradeSessionAutoModel({ sessionId: "session-1", model: "gpt-6-astra", effort: "ultra" });
-    assert.equal(astra.model, "gpt-6-astra");
+    assert.equal(astra.model, AUTO_MODEL_ORDER[2]);
      await assert.rejects(store.upgradeSessionAutoModel({ sessionId: "session-1", model: "gpt-6-sol", effort: "ultra" }), /cannot downgrade/i);
      const nextTurn = await store.selectSessionAutoModel({ sessionId: "session-1", model: "gpt-6-luna", effort: "low" });
      assert.equal(nextTurn.model, "gpt-6-luna");

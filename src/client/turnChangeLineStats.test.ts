@@ -54,6 +54,7 @@ test("renders plus and minus counts for every turn change, including zero", () =
     Copy: () => jsx("svg", {}),
     FileEditIcon: () => jsx("svg", {}),
     FileChangeDiffPopup: () => null,
+    RevealInFileManagerButton: () => null,
     _Fragment: Fragment,
     _jsx: jsx,
     _jsxs: jsxs,

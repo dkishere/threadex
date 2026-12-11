@@ -1,4 +1,4 @@
-import type { ActorRoom, ActorRound, ActorWorkItem, ActorWorkloadCounts, DomainActor } from "../domainActors";
+import { actorRoundIsIndividual, type ActorRoom, type ActorRound, type ActorWorkItem, type ActorWorkloadCounts, type DomainActor } from "../domainActors";
 import { mentionedActors, SIDE_CHAT_MAX_ACTORS } from "../sideChatRoom";
 
 export function actorRoundWorkItems(room: ActorRoom, round: ActorRound) {
@@ -80,8 +80,8 @@ export function actorTreeIds(actors: TreeActor[], actorId: string): Set<string> 
   return new Set([actorId, ...actors.filter(candidate => candidate.parentActorId === actorId).map(candidate => candidate.id)]);
 }
 
-function isIndividualRound(round: Pick<ActorRound, "namedActorIds">, actorId: string) {
-  return round.namedActorIds.length === 1 && round.namedActorIds[0] === actorId;
+function isIndividualRound(round: Pick<ActorRound, "namedActorIds" | "sessionTarget">, actorId: string) {
+  return actorRoundIsIndividual(round) && round.namedActorIds[0] === actorId;
 }
 
 /** Individual: rounds addressed only to the actor. Group: other rounds the actor's tree took part in. */

@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import test from "node:test";
-import { CURRENT_CLAUDE_TIER_MODELS, CURRENT_CODEX_TIER_MODELS } from "../modelCatalog";
+import { CURRENT_AGY_TIER_MODELS, CURRENT_CLAUDE_TIER_MODELS, CURRENT_CODEX_TIER_MODELS, MODEL_GROUP_TIERS } from "../modelCatalog";
 import { IntentApprovals } from "./intentApprovals";
 
 const cliPath = resolve(import.meta.dirname, "../../scripts/session-inspector.mjs");
@@ -36,6 +36,38 @@ test("actor CLI binds actions to its current turn and blocks arbitrary task crea
     const handed = await runCli(["actor_handoff", JSON.stringify(handoff)], env);
     assert.equal(handed.code, 0, handed.stderr);
     assert.deepEqual(received, { path: "/api/domain-actors/sessions/actor-task/action", body: { ...handoff, action: "actor_handoff", sourceTurnId: "actor-turn" } });
+  } finally { server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); }
+});
+
+test("an actor session's explicit context fork exposes create_task only, keeping other unscoped task tools blocked", async () => {
+  let childBody: any;
+  const server = createServer(async (request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    if (request.url === "/api/session-inspector/fork-source/actor-task/actor-turn") {
+      response.end(JSON.stringify({ sessionId: "actor-task", requestMetadata: { message: "Canonical user request" } }));
+    } else if (request.url === "/api/session-tasks") {
+      let body = ""; for await (const chunk of request) body += chunk;
+      childBody = JSON.parse(body);
+      response.end(JSON.stringify({ session: { id: "child" } }));
+    } else { response.writeHead(404); response.end(JSON.stringify({ error: "Unexpected path" })); }
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const address = server.address(); assert.ok(address && typeof address === "object");
+  const actorForkEnv = { RUNNER_SERVER_URL: `http://127.0.0.1:${address.port}`, THREADEX_DOMAIN_ACTOR: "1",
+    THREADEX_CONTEXT_FORK_REQUEST: "1", THREADEX_SESSION_ID: "actor-task", THREADEX_TURN_ID: "actor-turn",
+    THREADEX_ACTOR_CAPABILITY: "public-cli-fixture" };
+  try {
+    const exposedCommands = JSON.parse((await runCli(["help", "--all"], actorForkEnv)).stdout).commands.map((tool: any) => tool.name);
+    assert.ok(exposedCommands.includes("create_task"));
+    for (const blockedCommand of ["todo_create_task", "prompt_session", "subscribe_wait_event"]) {
+      assert.equal(exposedCommands.includes(blockedCommand), false, blockedCommand);
+    }
+    const created = await runCli(["create_task", '{"prompt":"Prepared handoff"}'], actorForkEnv);
+    assert.equal(created.code, 0, created.stderr);
+    assert.equal(childBody.contextFork, true);
+    assert.equal(childBody.parentSessionId, "actor-task");
+    assert.equal(childBody.sourceTurnId, "actor-turn");
+    assert.equal(childBody.prompt, "Prepared handoff");
   } finally { server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); }
 });
 
@@ -302,7 +334,8 @@ test("context-fork CLI loads source attachments via HTTP and preserves the sourc
     assert.equal(childBody.contextFork, true);
     assert.equal(childBody.managedMode, true);
     assert.equal(childBody.executionMode, "loop");
-    assert.match(childBody.prompt, /Canonical user request/);
+    assert.match(childBody.prompt, /Source message for attached files:\nCanonical user request/);
+    assert.doesNotMatch(childBody.prompt, /Canonical source request \(verbatim\):/);
     assert.deepEqual(childBody.attachments, [{ name: "reference.png", type: "image/png", path: "/tmp/reference.png" }]);
   } finally { await new Promise<void>(done => server.close(() => done())); }
 });
@@ -547,7 +580,13 @@ test(`interactive side chat ${running ? "queues" : "starts"} host work and rejec
     THREADEX_APPROVAL_POLICY: "granular" } });
   try {
     const listed = await rpc(1, "tools/list");
-    assert.deepEqual((listed.result as any).tools.map((tool: any) => tool.name), ["get_session", "search_sessions", "prompt_session", "post_group_chat"]);
+    const listedTools = (listed.result as any).tools as Array<any>;
+    assert.deepEqual(listedTools.map((tool) => tool.name), ["get_session", "search_sessions", "prompt_session", "post_group_chat", "actor_list", "create_thread"]);
+    const promptTool = listedTools.find((tool) => tool.name === "prompt_session");
+    assert.match(promptTool.description, /host session's language and regional variant/);
+    assert.match(promptTool.inputSchema.properties.message.description, /queueing with queueIfRunning/);
+    assert.match(promptTool.inputSchema.properties.queueIfRunning.description, /host session's own user turns via get_session/);
+    assert.match(promptTool.inputSchema.properties.steerIfRunning.description, /host session's own user turns via get_session/);
     const rejected = await rpc(2, "tools/call", { name: "prompt_session", arguments: { sessionId: "other", message: "Do it" } });
     assert.match(JSON.stringify(rejected), /only prompt its host session/);
     assert.equal(received.length, 0);
@@ -564,6 +603,91 @@ test(`interactive side chat ${running ? "queues" : "starts"} host work and rejec
   }
 });
 }
+
+for (const running of [false, true]) {
+test(`interactive side chat steerIfRunning=true ${running ? "steers running host turn" : "starts normal turn when host is idle"}`, async () => {
+  const received: Array<{ url?: string; body: any }> = [];
+  const server = createServer(async (request, response) => {
+    let text = "";
+    for await (const chunk of request) text += chunk;
+    received.push({ url: request.url, body: JSON.parse(text) });
+    if (request.url === "/api/session-inspector/session") {
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify({ session: { id: "host", workspaceId: "workspace" }, turns: running ? [{ id: "busy-turn" }] : [] }));
+      return;
+    }
+    if (request.url === "/api/runner/steer") {
+      response.setHeader("Content-Type", "application/json");
+      response.end(JSON.stringify({ ok: true, commandId: "cmd-1", sessionId: "host", turnId: "busy-turn", message: "Agent steered." }));
+      return;
+    }
+    response.setHeader("Content-Type", "text/event-stream");
+    response.end('event: result\ndata: {"sessionId":"host","turnId":"started-turn","reply":"Started"}\n\n');
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address(); assert.ok(address && typeof address === "object");
+  const rpc = cliHarness({ env: { ...process.env, RUNNER_SERVER_URL: `http://127.0.0.1:${address.port}`,
+    THREADEX_SESSION_ID: "host", THREADEX_TODO_AGENT_ROLE: "side_chat", THREADEX_SIDE_CHAT_HOST_PROMPT: "1",
+    THREADEX_WORKSPACE_MANAGER: "0", THREADEX_CONTINUITY_ONLY: "0", THREADEX_LIGHTWEIGHT_TODO: "0",
+    THREADEX_APPROVAL_POLICY: "granular" } });
+  try {
+    const result = await rpc(1, "tools/call", { name: "prompt_session", arguments: {
+      sessionId: "host", message: "Switch approach now", approvalPolicy: "never", forcePlan: true, steerIfRunning: true
+    } });
+    assert.equal((result.result as any).isError, undefined);
+    const payload = JSON.parse((result.result as any).content[0].text);
+    if (running) {
+      assert.equal(received[1].url, "/api/runner/steer");
+      assert.deepEqual(received[1].body, { sessionId: "host", turnId: "busy-turn", message: "Switch approach now", origin: "side-chat" });
+      assert.equal(payload.ok, true);
+      assert.equal(payload.mode, "steered");
+      assert.equal(payload.turnId, "busy-turn");
+      assert.equal(payload.commandId, "cmd-1");
+    } else {
+      assert.equal(received[1].url, "/api/chat");
+      assert.deepEqual(received[1].body, { sessionId: "host", workspaceId: "workspace",
+        message: "Switch approach now", approvalPolicy: "granular" });
+      assert.equal(payload.ok, true);
+      assert.equal(payload.mode, "runner");
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+}
+
+test("interactive side chat steerIfRunning=true surfaces runner steer errors without queueing", async () => {
+  const received: Array<{ url?: string; body: any }> = [];
+  const server = createServer(async (request, response) => {
+    let text = "";
+    for await (const chunk of request) text += chunk;
+    received.push({ url: request.url, body: JSON.parse(text) });
+    response.setHeader("Content-Type", "application/json");
+    if (request.url === "/api/session-inspector/session") {
+      response.end(JSON.stringify({ session: { id: "host", workspaceId: "workspace" }, turns: [{ id: "busy-turn" }] }));
+      return;
+    }
+    response.statusCode = 409;
+    response.end(JSON.stringify({ error: "Agent is not running." }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address(); assert.ok(address && typeof address === "object");
+  const rpc = cliHarness({ env: { ...process.env, RUNNER_SERVER_URL: `http://127.0.0.1:${address.port}`,
+    THREADEX_SESSION_ID: "host", THREADEX_TODO_AGENT_ROLE: "side_chat", THREADEX_SIDE_CHAT_HOST_PROMPT: "1",
+    THREADEX_WORKSPACE_MANAGER: "0", THREADEX_CONTINUITY_ONLY: "0", THREADEX_LIGHTWEIGHT_TODO: "0" } });
+  try {
+    const result = await rpc(1, "tools/call", { name: "prompt_session", arguments: {
+      sessionId: "host", message: "Switch approach now", steerIfRunning: true
+    } });
+    assert.equal((result.result as any).isError, true);
+    assert.match((result.result as any).content[0].text, /Agent is not running/);
+    assert.deepEqual(received.map((entry) => entry.url), ["/api/session-inspector/session", "/api/runner/steer"]);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
 
 test("post_group_chat posts from task sessions and the interactive side chat, never a transcript-only side chat", async () => {
   const received: Array<{ url?: string; body: any; capability: unknown }> = [];
@@ -593,6 +717,57 @@ test("post_group_chat posts from task sessions and the interactive side chat, ne
       ["/api/sessions/host/group-chat-posts", { requestId: "p1", message: "Review the login flow", sideChat: true }]
     ]);
     assert.equal(received[1].capability, undefined, "the actor credential is not sent to the group chat endpoint");
+  } finally { server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); }
+});
+
+test("side chat actor_list and create_thread work only in interactive side chat, never transcript-only side chat", async () => {
+  const received: Array<{ method?: string; url?: string; body: any }> = [];
+  const server = createServer(async (request, response) => {
+    let text = ""; for await (const chunk of request) text += chunk;
+    received.push({ method: request.method, url: request.url, body: text ? JSON.parse(text) : undefined });
+    response.setHeader("Content-Type", "application/json");
+    if (request.url?.startsWith("/api/sessions/host/side-chat-actors")) {
+      response.end(JSON.stringify({ workspaceId: "ws", projectId: "web", projectName: "Web", actors: [{ id: "actor-1", name: "Miku" }], nextOffset: null }));
+      return;
+    }
+    response.end(JSON.stringify({ ok: true, mode: "actor_thread", sessionId: "tx_new", turnId: "turn_new", actorId: "actor-1", uri: "threadex://ws/tx_new" }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  const address = server.address(); assert.ok(address && typeof address === "object");
+  const base = {
+    RUNNER_SERVER_URL: `http://127.0.0.1:${address.port}`,
+    THREADEX_SESSION_ID: "host",
+    THREADEX_TURN_ID: "",
+    THREADEX_DOMAIN_ACTOR: "0",
+    THREADEX_WORKSPACE_MANAGER: "0",
+    THREADEX_CONTINUITY_ONLY: "0",
+    THREADEX_LIGHTWEIGHT_TODO: "0",
+    THREADEX_MANAGER_CONCURRENT: "0",
+    THREADEX_CONCURRENT_ID: "",
+    THREADEX_TODO_AGENT_ROLE: "side_chat"
+  };
+  const interactive = { ...base, THREADEX_SIDE_CHAT_HOST_PROMPT: "1" };
+  const transcriptOnly = { ...base, THREADEX_SIDE_CHAT_HOST_PROMPT: "0" };
+  try {
+    const listed = await runCli(["actor_list", JSON.stringify({ offset: 0, limit: 5 })], interactive);
+    assert.equal(listed.code, 0, listed.stderr);
+    const createdOrdinary = await runCli(["create_thread", JSON.stringify({ requestId: "t1", prompt: "Investigate timeout", title: "Timeout" })], interactive);
+    assert.equal(createdOrdinary.code, 0, createdOrdinary.stderr);
+    const createdActor = await runCli(["create_thread", JSON.stringify({ requestId: "t2", prompt: "Implement fix", actorId: "actor-1" })], interactive);
+    assert.equal(createdActor.code, 0, createdActor.stderr);
+
+    const blockedList = await runCli(["actor_list", "{}"], transcriptOnly);
+    assert.equal(blockedList.code, 1);
+    assert.match(blockedList.stderr, /not available/);
+    const blockedCreate = await runCli(["create_thread", JSON.stringify({ requestId: "t3", prompt: "Nope" })], transcriptOnly);
+    assert.equal(blockedCreate.code, 1);
+    assert.match(blockedCreate.stderr, /not available/);
+
+    assert.deepEqual(received, [
+      { method: "GET", url: "/api/sessions/host/side-chat-actors?offset=0&limit=5", body: undefined },
+      { method: "POST", url: "/api/sessions/host/side-chat-threads", body: { requestId: "t1", prompt: "Investigate timeout", title: "Timeout" } },
+      { method: "POST", url: "/api/sessions/host/side-chat-threads", body: { requestId: "t2", prompt: "Implement fix", actorId: "actor-1" } }
+    ]);
   } finally { server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); }
 });
 
@@ -1255,14 +1430,20 @@ test("an ordinary session can become Concurrent main and wait for its workers in
     const spawnHelp = await runCli(["help", "concurrent_spawn"], env);
     assert.equal(spawnHelp.code, 0, spawnHelp.stderr);
     const modelGuide = JSON.parse(spawnHelp.stdout).inputSchema.properties.model.description;
-    for (const model of [...Object.values(CURRENT_CODEX_TIER_MODELS), ...Object.values(CURRENT_CLAUDE_TIER_MODELS)]) {
+    for (const model of [
+      ...Object.values(CURRENT_CODEX_TIER_MODELS),
+      ...Object.values(CURRENT_CLAUDE_TIER_MODELS),
+      ...Object.values(CURRENT_AGY_TIER_MODELS),
+      MODEL_GROUP_TIERS.agyThirdParty.m,
+      MODEL_GROUP_TIERS.agyThirdParty.hi
+    ]) {
       assert.ok(modelGuide.includes(model), model);
     }
-    const spawned = await runCli(["concurrent_spawn", JSON.stringify({ requestId: "review-1", task: "Review the parser", model: "claude-opus-5-5" })], env);
+    const spawned = await runCli(["concurrent_spawn", JSON.stringify({ requestId: "review-1", task: "Review the parser", model: "claude-opus-5-5", workloadKind: "deep_reasoning" })], env);
     assert.equal(spawned.code, 0, spawned.stderr);
     assert.equal(JSON.parse(spawned.stdout).localId, "c1");
     assert.deepEqual(requests[0], { url: "/api/concurrent/sessions/tx_main/fork", body: { requestId: "review-1", task: "Review the parser",
-      model: "claude-opus-5-5", approvalPolicy: "granular", origin: "agent", spawnTurnId: "main-turn" } });
+      model: "claude-opus-5-5", workloadKind: "deep_reasoning", approvalPolicy: "granular", origin: "agent", spawnTurnId: "main-turn" } });
     const waited = await runCli(["concurrent_wait", JSON.stringify({ timeoutSeconds: 10 })], env);
     assert.equal(waited.code, 0, waited.stderr);
     assert.deepEqual(JSON.parse(waited.stdout), { done: true, timedOut: false, members: [{ localId: "c1", settled: true }],
@@ -1271,7 +1452,19 @@ test("an ordinary session can become Concurrent main and wait for its workers in
     assert.deepEqual(requests[1].body, { turnId: "main-turn" });
     assert.equal((await runCli(["concurrent_stop", JSON.stringify({ localId: "c1" })], env)).code, 0);
     assert.deepEqual(requests.at(-1), { url: "/api/concurrent/sessions/tx_main/control", body: { localId: "c1", stopped: true } });
-    for (const role of [{ THREADEX_TODO_AGENT_ROLE: "side_chat" }, { THREADEX_WORKSPACE_MANAGER: "1", THREADEX_MANAGER_CONCURRENT: "1" }, { THREADEX_DOMAIN_ACTOR: "1" }]) {
+    const actorCommands = JSON.parse((await runCli(["help"], { ...env, THREADEX_DOMAIN_ACTOR: "1" })).stdout).commands.map((tool: { name: string }) => tool.name);
+    for (const name of ["concurrent_spawn", "concurrent_wait", "concurrent_stop", "concurrent_status", "concurrent_send"]) {
+      assert.ok(actorCommands.includes(name), `domain actor should expose ${name}`);
+    }
+    for (const blocked of ["todo_create_task", "prompt_session", "subscribe_wait_event", "create_task"]) {
+      assert.ok(!actorCommands.includes(blocked), `domain actor should still block ${blocked}`);
+    }
+    for (const role of [
+      { THREADEX_TODO_AGENT_ROLE: "side_chat" },
+      { THREADEX_TODO_AGENT_ROLE: "planner" },
+      { THREADEX_DOMAIN_ACTOR: "1", THREADEX_TODO_AGENT_ROLE: "planner" },
+      { THREADEX_WORKSPACE_MANAGER: "1", THREADEX_MANAGER_CONCURRENT: "1" }
+    ]) {
       const hidden = JSON.parse((await runCli(["help"], { ...env, ...role })).stdout).commands.map((tool: { name: string }) => tool.name);
       assert.ok(!hidden.includes("concurrent_spawn"), JSON.stringify(role));
     }

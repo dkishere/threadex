@@ -87,7 +87,7 @@ type Props = {
   ariaLabel?: string;
   ariaControls?: string;
   ariaActiveDescendant?: string;
-  disabled?: boolean;
+  disabledReason?: string;
   value: string;
   links: ComposerInlineLink[];
   placeholder: string;
@@ -129,7 +129,8 @@ function serializedCaretOffset(nodes: ComposerNode[], path: number[], offset: nu
   return "text" in node ? result + Math.min(offset, node.text.length) : result;
 }
 
-export const InlineLinkComposer = forwardRef<InlineLinkComposerHandle, Props>(function InlineLinkComposer({ value, links, placeholder, disabled = false, ariaLabel = "Message", ariaControls, ariaActiveDescendant, onChange, onPasteLink, onRemoveLink, onOpenLink, onUnhandledPaste, onKeyDown, onBlur }, ref) {
+export const InlineLinkComposer = forwardRef<InlineLinkComposerHandle, Props>(function InlineLinkComposer({ value, links, placeholder, disabledReason, ariaLabel = "Message", ariaControls, ariaActiveDescendant, onChange, onPasteLink, onRemoveLink, onOpenLink, onUnhandledPaste, onKeyDown, onBlur }, ref) {
+  const disabled = Boolean(disabledReason);
   const editableRef = useRef<HTMLDivElement | null>(null);
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
@@ -216,14 +217,14 @@ export const InlineLinkComposer = forwardRef<InlineLinkComposerHandle, Props>(fu
     return <span {...attributes} contentEditable={false} className="composer-inline-link" title={link.uri}>
       <UrlTagIcon url={link.uri} />
       <button type="button" className="composer-inline-link-title" onMouseDown={(event) => event.preventDefault()} onClick={() => onOpenLink(link)}>{link.status === "loading" ? "Loading link…" : link.title}</button>
-      <button type="button" disabled={disabled} onMouseDown={(event) => event.preventDefault()} onClick={() => {
+      <button type="button" disabled={disabled} title={disabledReason} onMouseDown={(event) => event.preventDefault()} onClick={() => {
         const path = ReactEditor.findPath(editor, element);
         Transforms.removeNodes(editor, { at: path });
         onRemoveLink(link.id);
       }} aria-label={`Remove ${link.title}`}>×</button>
       {children}
     </span>;
-  }, [disabled, editor, linksById, onOpenLink, onRemoveLink]);
+  }, [disabled, disabledReason, editor, linksById, onOpenLink, onRemoveLink]);
 
   return <Slate editor={editor} initialValue={deserialize(value, links) as never} onValueChange={(nextValue) => {
     const nodes = nextValue as ComposerNode[];
@@ -243,6 +244,7 @@ export const InlineLinkComposer = forwardRef<InlineLinkComposerHandle, Props>(fu
       aria-autocomplete={ariaControls ? "list" : undefined}
       readOnly={disabled}
       aria-disabled={disabled}
+      title={disabledReason}
       data-placeholder={placeholder}
       placeholder={placeholder}
       renderElement={renderElement}

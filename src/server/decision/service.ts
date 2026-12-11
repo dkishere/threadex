@@ -2,6 +2,7 @@ import type { AutoModelSettings } from "../autoModelSettings";
 import type { SessionStore } from "../sessionStore";
 import { createDecisionPolicy, DEFAULT_POLICY, type DecisionAudit } from "./policy";
 import { jevBackend } from "./jev";
+import { googleBackend } from "./google";
 import { openaiBackend } from "./openai";
 import { llmBackend, type LlmDecisionRunner } from "./llm";
 import type { Decision, DecisionRequest, DecisionResult } from "./types";
@@ -43,7 +44,12 @@ export function durableDecision(decide: (audit: (req: DecisionRequest["audit"], 
 
 export function createDecisionService(settings: AutoModelSettings, store: Pick<SessionStore, "getDecisionRecord" | "saveDecisionRecord" | "recordTokenUsage">, runLlm?: LlmDecisionRunner): Decision {
   return durableDecision(audit => createDecisionPolicy({
-    backends: [jevBackend({ apiKey: settings.backendKey("jev") }), openaiBackend({ apiKey: settings.backendKey("openai") }), llmBackend(runLlm)],
+    backends: [
+      jevBackend({ apiKey: settings.backendKey("jev") }),
+      googleBackend({ apiKey: settings.backendKey("google") }),
+      openaiBackend({ apiKey: settings.backendKey("openai") }),
+      llmBackend(runLlm)
+    ],
     policy: purpose => settings.policies()[purpose] ?? DEFAULT_POLICY,
     audit
   }), {

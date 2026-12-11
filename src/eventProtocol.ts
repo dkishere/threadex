@@ -11,6 +11,7 @@ export const CLIENT_EVENT_TYPES = [
   "runner.runner.callback_error",
   "runner.approval.requested",
   "runner.approval.resolved",
+  "runner.steer",
   // Compact liveness only (no text); the full payload streams over runner SSE.
   "runner.subagent_activity",
   "session.imported",

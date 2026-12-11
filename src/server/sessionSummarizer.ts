@@ -1,5 +1,7 @@
-import { DEFAULT_MODEL, isClaudeModel } from "../modelCatalog";
+import { DEFAULT_MODEL, isAgyModel, isClaudeModel, isKiroModel } from "../modelCatalog";
 import { runClaudeOneShot } from "./claudeOneShot";
+import { closeAgyOneShotPool, runAgyOneShot } from "./agyOneShot";
+import { runKiroOneShot } from "./kiroOneShot";
 import { detectConversationLanguage } from "./conversationLanguage";
 import type { HelperModels } from "./helperModelSettings";
 import { applyOutcomeAssessment, buildOutcomeStatusPrompt, outcomeEvidenceHash, type OutcomeEvidence } from "./lightweightTodo";
@@ -49,7 +51,7 @@ const SUMMARIZER_LONG_INPUT_CHAR_THRESHOLD = 100_000;
 type SummarizerModels = Pick<HelperModels, "summarizerModel" | "summarizerLongModel">;
 
 type ClaudeAccountScope = { workspaceId: string; sessionId?: string | null };
-type BackgroundRunControl = { signal?: AbortSignal; onEvent?: (event: unknown) => void; outputSchema?: Record<string, unknown>; effort?: AgentCliReasoningEffort | "minimal" };
+type BackgroundRunControl = { signal?: AbortSignal; onEvent?: (event: unknown) => void; outputSchema?: Record<string, unknown>; effort?: AgentCliReasoningEffort | "minimal"; fastMode?: boolean; agySessionId?: string | null; onAgySessionId?: (sessionId: string) => void };
 
 class SummarizerPendingError extends Error {
   constructor(message: string, readonly workspaceId: string) {
@@ -324,6 +326,7 @@ export class SessionSummarizer {
       entry.runner.stop();
     }
     this.lunaRunners.clear();
+    void closeAgyOneShotPool();
   }
 
   noteSessionActivity(sessionId: string) {
@@ -702,6 +705,8 @@ export class SessionSummarizer {
   private async runSummarizerLuna(prompt: string, workspaceCodexHome: string | null, model?: string, lane = "summary", accountId?: string | null, claudeScope?: ClaudeAccountScope, control?: BackgroundRunControl) {
     control?.signal?.throwIfAborted();
     if (model && isClaudeModel(model)) return this.runSummarizerClaude(prompt, model, claudeScope, control);
+    if (model && isAgyModel(model)) return this.runSummarizerAgy(prompt, model, claudeScope, control);
+    if (model && isKiroModel(model)) return this.runSummarizerKiro(prompt, model, claudeScope, control);
     const key = JSON.stringify([workspaceCodexHome, lane, accountId ?? null]);
     const previous = this.lunaQueues.get(key) ?? Promise.resolve();
     const run = previous.then(() => {
@@ -730,6 +735,45 @@ export class SessionSummarizer {
       signal: control?.signal,
       configDir: account?.configDir ?? null
     });
+    return { responseText: result.responseText, usage: result.usage, accountId: null };
+  }
+
+  private async runSummarizerAgy(prompt: string, model: string, scope?: ClaudeAccountScope, control?: BackgroundRunControl) {
+    if (this.closed) throw new Error("Session summarizer is closed");
+    const account = scope ? await this.store.resolveAgyAccount?.(scope) : null;
+    const result = await runAgyOneShot({
+      model,
+      prompt,
+      systemPrompt: SUMMARIZER_BASE_INSTRUCTIONS,
+      reasoningEffort: control?.effort ?? this.config.reasoningEffort,
+      timeoutMs: this.config.timeoutMs,
+      idleTimeout: true,
+      onEvent: control?.onEvent,
+      signal: control?.signal,
+      configDir: account?.configDir ?? null,
+      ...(control?.agySessionId ? { resume: control.agySessionId } : {})
+    });
+    if (result.sessionId) control?.onAgySessionId?.(result.sessionId);
+    return { responseText: result.responseText, usage: result.usage, accountId: null };
+  }
+
+  /** Kiro helpers run on the session's Kiro account; `agySessionId` carries the Kiro ACP session for multi-step tasks. */
+  private async runSummarizerKiro(prompt: string, model: string, scope?: ClaudeAccountScope, control?: BackgroundRunControl) {
+    if (this.closed) throw new Error("Session summarizer is closed");
+    const account = scope ? await this.store.resolveKiroAccount?.(scope) : null;
+    const result = await runKiroOneShot({
+      model,
+      prompt,
+      systemPrompt: SUMMARIZER_BASE_INSTRUCTIONS,
+      reasoningEffort: control?.effort ?? this.config.reasoningEffort,
+      timeoutMs: this.config.timeoutMs,
+      idleTimeout: true,
+      onEvent: control?.onEvent,
+      signal: control?.signal,
+      configDir: account?.configDir ?? null,
+      ...(control?.agySessionId ? { resume: control.agySessionId } : {})
+    });
+    if (result.sessionId) control?.onAgySessionId?.(result.sessionId);
     return { responseText: result.responseText, usage: result.usage, accountId: null };
   }
 
@@ -780,7 +824,8 @@ export class SessionSummarizer {
       control?.signal?.addEventListener("abort", abort, { once: true });
       try {
         control?.signal?.throwIfAborted();
-        const result = await entry.runner.run(prompt, { model, reasoningEffort: control?.effort ?? this.config.reasoningEffort, outputSchema: control?.outputSchema, onEvent: control?.onEvent });
+        const result = await entry.runner.run(prompt, { model, reasoningEffort: control?.effort ?? this.config.reasoningEffort,
+          outputSchema: control?.outputSchema, onEvent: control?.onEvent, fastMode: control?.fastMode });
         if (!sameAuthIdentity(result.authIdentity, authSnapshot.identity)) {
           entry.runner.stop();
           if (this.lunaRunners.get(key) === entry) {

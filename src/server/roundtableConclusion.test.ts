@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { parseRoundtableConclusion, roundtableIssueKind, roundtableSynthesisMarkdown } from "../roundtable";
+import { parseRoundtableConclusion, roundtableIssueKind, roundtableSynthesisMarkdown, withRoundtableConclusion, type RoundtableRound, type RoundtableSummary } from "../roundtable";
+import { isReviewReport } from "../reviewReport";
 
 const names = ["Robin", "Willow"];
 const findings = {
@@ -88,11 +90,161 @@ test("item titles and section kinds make a summary scannable, and unusable displ
     { ...titled, sections: [{ title: "Findings", items: [{ text: "Bug", actors: ["Robin"] }, { text: "Gap", actors: ["Willow"] }] }] });
 });
 
+// Shape of a real research round whose host reply put a question in the title and left its text empty.
+const researchWithTitleOnlyQuestion = {
+  taskType: "research", template: "summary", overview: "Both actors support a schedule first.",
+  sections: [
+    { title: "Proposals", items: [{ title: "Ship explicit schedules first", text: "Users pre-authorise the run.", actors: names }] },
+    { title: "Open questions", kind: "questions", items: [
+      { title: "Is waking per actor or per project?", text: "", actors: ["Willow"] },
+      { title: "Which tier does AGY offer?", actors: ["Robin"] },
+      { title: "Should schedules use a separate table?", text: null, actors: ["Willow"] }
+    ] }
+  ]
+};
+const finishedRound = (summary: string, overrides: Partial<RoundtableRound> = {}) => ({
+  turnId: "rt_1", sessionId: "tx_1", revision: 3, prompt: "Topic", created: "", status: "done", context: null, summarizerModel: "", hostModel: "", hostEffort: "",
+  answers: names.map(name => ({ actor: { id: name, name, model: "", effort: "", systemPrompt: "" }, status: "done", text: "", error: null })),
+  summary, synthesis: null, error: null, tokenIn: 0, tokenOut: 0, ...overrides
+}) as RoundtableRound;
+
+test("a titled item without text (a question stated in its title) is a complete item", () => {
+  const parsed = parseRoundtableConclusion("```json\n" + JSON.stringify(researchWithTitleOnlyQuestion) + "\n```", names)!;
+  assert.ok(parsed, "one title-only item must not discard the whole conclusion");
+  assert.deepEqual((parsed as RoundtableSummary).sections[1].items, [
+    { title: "Is waking per actor or per project?", text: "", actors: ["Willow"] },
+    { title: "Which tier does AGY offer?", text: "", actors: ["Robin"] },
+    { title: "Should schedules use a separate table?", text: "", actors: ["Willow"] }
+  ]);
+  assert.equal((parsed as RoundtableSummary).sections[0].items[0].text, "Users pre-authorise the run.");
+  const markdown = roundtableSynthesisMarkdown(parsed, 2);
+  assert.match(markdown, /- \*\*Is waking per actor or per project\?\*\* — Willow\n- \*\*Which tier does AGY offer\?\*\* — Robin\n- \*\*Should schedules use a separate table\?\*\* — Willow$/);
+  assert.match(markdown, /- \*\*Ship explicit schedules first\*\*\n  Users pre-authorise the run\. — Robin, Willow/);
+  // Fenced JSON remains parseable even when an item's text itself contains a Markdown code fence.
+  const withInnerFence = {
+    taskType: "code_review", template: "summary", overview: "One snippet suggested.",
+    sections: [{ title: "Findings", items: [{ title: "Wrap helper", text: "Example:\n```ts\nconst ok = true;\n```", actors: ["Robin"] }] }]
+  };
+  const parsedInner = parseRoundtableConclusion("```json\n" + JSON.stringify(withInnerFence) + "\n```", names)!;
+  assert.deepEqual(parsedInner, withInnerFence);
+  // Nothing to show is still invalid: an untitled item needs text, and attribution is still required.
+  for (const item of [{ text: "", actors: ["Robin"] }, { actors: ["Robin"] }, { title: " ", text: " ", actors: ["Robin"] },
+    { title: "Q?", text: 3, actors: ["Robin"] }, { title: "Q?", text: "", actors: [] }, { title: "Q?", text: "", actors: ["Ghost"] }, null])
+    assert.equal(parseRoundtableConclusion(JSON.stringify({ ...findings, sections: [{ title: "Findings", items: [item] }] }), names), null, JSON.stringify(item));
+});
+
+test("a finished round whose host reply was rejected earlier shows its conclusion without rewriting the stored round", () => {
+  const raw = "```json\n" + JSON.stringify(researchWithTitleOnlyQuestion) + "\n```";
+  const stored = finishedRound(raw);
+  const recovered = withRoundtableConclusion(stored);
+  assert.equal(recovered.synthesis?.template, "summary");
+  assert.equal(recovered.synthesis?.taskType, "research");
+  assert.match(recovered.summary, /^Both actors support a schedule first\./);
+  assert.ok(!recovered.summary.includes("```"), "copy text is the readable form, not the fenced JSON");
+  assert.equal(stored.synthesis, null, "the stored round is left untouched");
+  assert.equal(stored.summary, raw);
+  // The same reply is recovered when the host did not fence it.
+  assert.equal(withRoundtableConclusion(finishedRound(JSON.stringify(researchWithTitleOnlyQuestion))).synthesis?.taskType, "research");
+});
+
+test("rounds that are not recoverable conclusions come back unchanged", () => {
+  const unchanged = (round: RoundtableRound) => assert.equal(withRoundtableConclusion(round), round);
+  // An ordinary JSON code block that is not a round table conclusion.
+  unchanged(finishedRound("```json\n{\"name\":\"threadex\",\"private\":true}\n```"));
+  unchanged(finishedRound("Here is the config:\n```json\n{\"taskType\":\"research\"}\n```"));
+  // Invalid or truncated JSON, plain prose and an unknown actor keep the raw reply as the fallback.
+  unchanged(finishedRound("```json\n{\"taskType\":\"research\",\"template\":\"summary\",\"overview\":\"cut off"));
+  unchanged(finishedRound("Both actors agree on a schedule."));
+  unchanged(finishedRound(""));
+  unchanged(finishedRound("```json\n" + JSON.stringify({ ...researchWithTitleOnlyQuestion, sections: [{ title: "A", items: [{ title: "Q?", actors: ["Ghost"] }] }] }) + "\n```"));
+  // Only a finished round without a conclusion is recovered.
+  const raw = "```json\n" + JSON.stringify(researchWithTitleOnlyQuestion) + "\n```";
+  for (const status of ["queued", "context", "actors", "host", "error", "stopped"] as const) unchanged(finishedRound(raw, { status }));
+  const parsed = parseRoundtableConclusion(raw, names)!;
+  unchanged(finishedRound(raw, { synthesis: parsed }));
+});
+
 test("a review with no findings can state its limits without fabricated sections", () => {
   const empty = { taskType: "code_review", template: "summary", overview: "No findings were reported; runtime behaviour was not tested.", sections: [] };
   const parsed = parseRoundtableConclusion(JSON.stringify(empty), names)!;
   assert.deepEqual(parsed, empty);
   assert.equal(roundtableSynthesisMarkdown(parsed, 2), empty.overview);
+});
+
+const reviewExample: unknown = JSON.parse(readFileSync(new URL("../../skills/threadex-code-review/example.json", import.meta.url), "utf8"));
+assert.ok(isReviewReport(reviewExample));
+const firstFinding = reviewExample.findings[0];
+const reviewReport = {
+  ...reviewExample,
+  findings: [firstFinding, { ...firstFinding, id: "F2", title: "Retry can duplicate writes" }],
+  counts: { ...reviewExample.counts, shouldFix: 2 }
+};
+const review = {
+  taskType: "code_review", template: "review", report: reviewReport, issues: [
+    { topic: "F2", positions: [
+      { view: "Fix now", actors: ["Robin"], details: [{ actors: ["Robin"], detail: "Retries reuse the same key." }] },
+      { view: "Verify first", actors: ["Willow"], details: [{ actors: ["Willow"], detail: "The retry path was not exercised." }] }
+    ] },
+    { topic: "F1", positions: [{ view: "Fix before merge", actors: names, details: [{ actors: ["Willow"], detail: "The draft is overwritten." }] }] }
+  ]
+};
+
+test("a structured review keeps the report and attributes positions across findings", () => {
+  const raw = "```json\n" + JSON.stringify(review) + "\n```";
+  const parsed = parseRoundtableConclusion(raw, names)!;
+  assert.deepEqual(parsed, review, "the issue order can differ from the report's finding order");
+  const markdown = roundtableSynthesisMarkdown(parsed, names.length);
+  const reportFence = /^```json\n([\s\S]+?)\n```\n\n/.exec(markdown);
+  assert.ok(reportFence);
+  assert.deepEqual(JSON.parse(reportFence[1]), reviewReport);
+  assert.match(markdown, /\*\*Consensus\*\*[\s\S]*F1 · Switching sessions clears the pending draft[\s\S]*Fix before merge — Robin, Willow[\s\S]*Willow: The draft is overwritten\./);
+  assert.match(markdown, /\*\*Disagreements\*\*[\s\S]*F2 · Retry can duplicate writes[\s\S]*Fix now — Robin[\s\S]*Robin: Retries reuse the same key\.[\s\S]*Verify first — Willow[\s\S]*Willow: The retry path was not exercised\./);
+  assert.deepEqual(withRoundtableConclusion(finishedRound(raw)).synthesis, review);
+});
+
+test("a saved host reply using originalLevel renders the review and its positions", () => {
+  const rating = { reviewer: "Robin", dimension: "scenario", originalLevel: 1, reason: "Edge case" };
+  const raw = JSON.stringify({ ...review, report: { ...reviewReport, findings: [
+    { ...firstFinding, disagreements: [rating] }, reviewReport.findings[1]
+  ] } });
+  const parsed = withRoundtableConclusion(finishedRound(raw)).synthesis;
+  assert.ok(parsed?.template === "review");
+  assert.equal(parsed.report.findings[0].disagreements[0].level, 1);
+  assert.deepEqual(parsed.issues, review.issues);
+});
+
+test("a structured review with no findings keeps its report and has no position groups", () => {
+  const report = { ...reviewExample, findings: [], verdict: "ok", counts: { ...reviewExample.counts, shouldFix: 0 } };
+  const empty = { ...review, report, issues: [] };
+  const parsed = parseRoundtableConclusion(JSON.stringify(empty), names)!;
+  assert.deepEqual(parsed, empty);
+  assert.equal(roundtableSynthesisMarkdown(parsed, names.length), "```json\n" + JSON.stringify(report, null, 2) + "\n```");
+});
+
+test("a structured review rejects mismatched finding coverage and invalid actor attribution", () => {
+  const [disagreement, consensus] = review.issues;
+  const [firstPosition, secondPosition] = disagreement.positions;
+  for (const invalid of [
+    { ...review, taskType: "research" },
+    { ...review, scope: [] },
+    { ...review, template: "summary", overview: "Review", sections: [], issues: undefined },
+    { ...review, report: { ...reviewReport, counts: { ...reviewReport.counts, block: 1 } } },
+    { ...review, report: { ...reviewReport, findings: [firstFinding, firstFinding] } },
+    { ...review, issues: [consensus] },
+    { ...review, issues: [consensus, consensus] },
+    { ...review, issues: [consensus, { ...disagreement, topic: "Unknown" }] },
+    { ...review, issues: [consensus, { ...disagreement, topic: " F2 " }] },
+    ...[
+      [], [null], [{ ...firstPosition, view: " " }],
+      [{ ...firstPosition, actors: ["Ghost"] }], [{ ...firstPosition, actors: ["Robin", "Robin"] }],
+      [firstPosition, { ...secondPosition, actors: ["Robin"] }],
+      [{ ...firstPosition, details: [{ actors: ["Willow"], detail: "Another actor's reason" }] }],
+      [{ ...firstPosition, details: [{ actors: ["Robin", "Robin"], detail: "Duplicate actor" }] }],
+      [{ ...firstPosition, details: [...firstPosition.details, { actors: ["Robin"], detail: "Duplicate detail attribution" }] }]
+    ].map(positions => ({ ...review, issues: [consensus, { ...disagreement, positions }] }))
+  ]) assert.equal(parseRoundtableConclusion(JSON.stringify(invalid), names), null, JSON.stringify(invalid));
+  assert.equal(parseRoundtableConclusion(JSON.stringify(review), ["Robin"]), null);
+  assert.equal(parseRoundtableConclusion(JSON.stringify(review), ["Robin", "Robin"]), null);
 });
 
 test("a rollout proposal and verification caveat do not invent opposition or another supporter", () => {

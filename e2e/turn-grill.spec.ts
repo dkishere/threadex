@@ -270,7 +270,7 @@ test("Grill rejects a turn from another session", async ({ request }) => {
   expect(response.status()).toBe(404);
 });
 
-test("older completed turns offer Grill and keep the review under the selected turn", async ({ page, request }) => {
+test("an ordinary run allows starting and retrying Grill on the selected completed turn", async ({ page, request }) => {
   const session = scenarioSessions.switchBeta;
   await selectSession(request, session.id);
   const olderTurnId = `${session.id}-baseline`;
@@ -282,7 +282,10 @@ test("older completed turns offer Grill and keep the review under the selected t
     const snapshot = data.activeSession ?? data;
     if (snapshot.session?.id === session.id && snapshot.turns?.length) {
       const previous = snapshot.turns.at(-1);
-      snapshot.turns.push({ ...previous, id: "grill-latest-fixture", status: "done", userInput: "Latest request", agentResponse: "Latest response" });
+      snapshot.turns.push(
+        { ...previous, id: "grill-latest-fixture", status: "done", userInput: "Latest request", agentResponse: "Latest response" },
+        { ...previous, id: "grill-running-fixture", status: "running", userInput: "Ordinary running request", agentResponse: "" }
+      );
     }
     data.grillSummaries = saved ? [{ sessionId: session.id, turnId: olderTurnId, revision: saved.revision, pending: true }] : [];
     await route.fulfill({ response, json: data });
@@ -291,6 +294,7 @@ test("older completed turns offer Grill and keep the review under the selected t
     const turnId = new URL(route.request().url()).pathname.split("/").at(-2)!;
     if (route.request().method() === "GET") return route.fulfill({ json: { grill: turnId === olderTurnId ? saved : null } });
     reviewedTurnIds.push(turnId);
+    if (reviewedTurnIds.length === 1) return route.fulfill({ status: 500, json: { error: "Griller unavailable" } });
     const issues = [{ id: "q1", md: "Does this older turn cover its empty-input case?", responseMd: "", status: "open" as const, selected: true, dropped: false }];
     saved = { revision: 1, status: "ready", updated: "", error: null, issues,
       rounds: [{ id: "older-review", action: "start", prompt: "", created: "", issues }] };
@@ -300,9 +304,14 @@ test("older completed turns offer Grill and keep the review under the selected t
   await expect(page.getByRole("button", { name: "Fork from this message", exact: true })).toHaveCount(2);
   await expect(page.getByRole("button", { name: "Grill agent", exact: true })).toHaveCount(2);
   const olderTurn = page.locator(`.message[data-turn-id="${olderTurnId}"]`);
+  await expect(olderTurn.getByRole("button", { name: "Fork from this message", exact: true })).toHaveAttribute(
+    "title", "Fork from this completed message (the running turn continues here)"
+  );
   await olderTurn.getByRole("button", { name: "Grill agent", exact: true }).click();
+  await expect(olderTurn.getByRole("alert")).toContainText("Griller unavailable");
+  await olderTurn.getByRole("button", { name: "Retry Grill", exact: true }).click();
   await expect(olderTurn.getByRole("region", { name: "Grill review", exact: true })).toContainText("older turn");
-  expect(reviewedTurnIds).toEqual([olderTurnId]);
+  expect(reviewedTurnIds).toEqual([olderTurnId, olderTurnId]);
   await expect(olderTurn.getByRole("button", { name: "Grill agent", exact: true })).toHaveCount(0);
   await expect(page.locator('[data-turn-id="grill-latest-fixture"]').getByRole("button", { name: "Grill agent", exact: true })).toBeVisible();
   await expect(page.locator(`.prompt-turn-card[data-turn-id="${olderTurnId}"]`).getByLabel("Grill: Await ack", { exact: true })).toBeVisible();
@@ -310,5 +319,5 @@ test("older completed turns offer Grill and keep the review under the selected t
   await page.reload();
   await expect(olderTurn.getByRole("region", { name: "Grill review", exact: true })).toContainText("older turn");
   await expect(page.getByRole("button", { name: "Grill agent", exact: true })).toHaveCount(1);
-  expect(reviewedTurnIds).toEqual([olderTurnId]);
+  expect(reviewedTurnIds).toEqual([olderTurnId, olderTurnId]);
 });

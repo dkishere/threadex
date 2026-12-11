@@ -18,6 +18,15 @@ Task blockers are first-class records in the workspace actor room, so actors
   not shown in actor context.
 - One active blocker per task session, kind and cause (deduplicated). Replayed
   runner events older than the last closing of the same cause never reopen it.
+- Not every record is a real blocker (for example the summariser misreads a
+  pending item). The owner or executor closes such a record with
+  `actor_blocker_update` `update=dismiss` and a required reason, at any active
+  status including `escalated`. It ends as `dismissed`, not `resolved`, because
+  nothing was fixed; the history entry is `by` that actor with the note
+  `Dismissed as not a real blocker: <reason>`, and an escalation is announced in
+  the group chat as dismissed with that reason. Other actors cannot dismiss, and
+  a self-clearing wait is never dismissed this way. The owner's automatic
+  assessment (`remind`) does not dismiss or de-escalate by itself.
 
 ## Sources
 
@@ -29,6 +38,14 @@ Task blockers are first-class records in the workspace actor room, so actors
 | `rate_limit` | `runner.pending` (not Stop) | `runner.runner.started` |
 | `allocation` | `work.blockedBy` at dispatch | dispatch |
 | `task_error` | `runner.error` | a later `runner.result` |
+
+The summariser records a blocker only for an explicit reason progress cannot
+continue. An item merely left for the user to decide or approve (a to-do or
+follow-up entry, "not changed, you decide whether to change it", an offer) stays
+an issue without a blocker, unless the update says progress cannot continue
+without the user's answer (`BLOCKER_INSTRUCTIONS` in
+`src/server/commentaryHeadline.ts`). This is a prompt rule: a live summariser
+may still misjudge, which is why `dismiss` exists.
 
 A new non-self-clearing blocker without a proposal asks its owner actor for a
 solution (`proposeBlockerSolution`, owner's model). Proposals marked

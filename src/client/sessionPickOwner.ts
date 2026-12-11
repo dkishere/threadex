@@ -2,6 +2,7 @@ import { ApiError, apiJson } from "./apiClient";
 
 export type PickOwnerReason = "session_actor_bound" | "session_project_unresolved" | "project_has_no_actors" | "pick_owner_pending";
 export type PickOwnerStatus = {
+  workspaceId: string;
   eligible: boolean;
   reason: PickOwnerReason | null;
   projectId: string | null;
@@ -46,6 +47,6 @@ export function loadSessionPickOwner(sessionId: string, signal?: AbortSignal) {
   return apiJson<PickOwnerStatus>(`/api/sessions/${encodeURIComponent(sessionId)}/pick-owner`, { signal, fresh: true });
 }
 
-export function submitSessionPickOwner(sessionId: string, input: { requestId: string; message: string; chatProjectId: string }) {
+export function submitSessionPickOwner(sessionId: string, input: { requestId: string; message: string; workspaceId: string; chatProjectId: string; namedActorIds?: string[] }) {
   return apiJson<PickOwnerResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/pick-owner`, { method: "POST", body: input });
 }

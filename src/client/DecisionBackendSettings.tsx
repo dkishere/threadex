@@ -2,11 +2,11 @@ import { useEffect, useState } from "react";
 import { DECISION_BACKENDS, type DecisionPolicies, type ConfiguredDecisionBackend } from "../decisionSettings";
 
 type Settings = { backends: Record<ConfiguredDecisionBackend, { apiKeyConfigured: boolean }>; policies: DecisionPolicies };
-const labels = { jev: "Jev", openai: "OpenAI Decisions", llm: "LLM simulation (Codex / Claude Code)" };
+const labels: Record<ConfiguredDecisionBackend, string> = { jev: "Jev", google: "Google Decisions", openai: "OpenAI Decisions", llm: "LLM simulation (Codex / Claude Code)" };
 const purposes: Record<string, string> = { model_select: "Auto model selection", sh_pick: "Actor selection", claim_tiebreak: "Claim tiebreak" };
 export function DecisionBackendSettings() {
   const [settings, setSettings] = useState<Settings>();
-  const [keys, setKeys] = useState({ jev: "", openai: "", llm: "" });
+  const [keys, setKeys] = useState<Record<ConfiguredDecisionBackend, string>>({ jev: "", google: "", openai: "", llm: "" });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -38,10 +38,10 @@ export function DecisionBackendSettings() {
     <p>LLM simulation uses your workspace’s Codex login or selected Claude Code account and inherits the summarizer and long-input models from Helper models. No API key is needed. Its probabilities are uncalibrated ranking estimates; tune their thresholds separately. Actor policies control actor routing.</p>
     {DECISION_BACKENDS.filter(id => id !== "llm").map(id => <form className="account-login-form" key={id} onSubmit={event => { event.preventDefault(); void save({ backend: id, apiKey: keys[id].trim() }, id); }}>
       <label><span>{labels[id]} API key</span><input type="password" autoComplete="new-password" spellCheck={false} value={keys[id]}
-        placeholder={settings?.backends[id].apiKeyConfigured ? "Key configured — enter a replacement" : "Enter API key"}
+        placeholder={settings?.backends?.[id]?.apiKeyConfigured ? "Key configured — enter a replacement" : "Enter API key"}
         disabled={busy || !settings} onChange={event => setKeys(current => ({ ...current, [id]: event.target.value }))} /></label>
       <div className="account-login-actions"><button className="secondary" disabled={busy || !settings || !keys[id].trim()}>Save key</button>
-        <button className="secondary" type="button" disabled={busy || !settings?.backends[id].apiKeyConfigured} onClick={() => void save({ backend: id, apiKey: "" }, id)}>Remove key</button></div>
+        <button className="secondary" type="button" disabled={busy || !settings?.backends?.[id]?.apiKeyConfigured} onClick={() => void save({ backend: id, apiKey: "" }, id)}>Remove key</button></div>
     </form>)}
     {settings && <form className="account-login-form" onSubmit={event => { event.preventDefault(); void save({ policies: settings.policies }); }}>
       {Object.entries(settings.policies).map(([purpose, policy]) => <fieldset key={purpose} disabled={busy}>
@@ -53,7 +53,7 @@ export function DecisionBackendSettings() {
           {backendOrders().map(order => <option key={order.join(",")} value={order.join(",")}>{order.map(id => labels[id]).join(" → ")}</option>)}
         </select></label>
         {purpose === "model_select" ? <p>Confidence below 0.3 upgrades one model tier. Custom model rules apply below.</p> : DECISION_BACKENDS.map(id => <label key={id}><span>{labels[id]} threshold</span>
-          <input type="number" min="0" max="1" step="0.01" required value={policy.threshold[id]} onChange={event => setSettings({ ...settings, policies: { ...settings.policies, [purpose]: { ...policy, threshold: { ...policy.threshold, [id]: event.target.valueAsNumber } } } })} /></label>)}
+          <input type="number" min="0" max="1" step="0.01" required value={policy.threshold?.[id] ?? 0.5} onChange={event => setSettings({ ...settings, policies: { ...settings.policies, [purpose]: { ...policy, threshold: { ...policy.threshold, [id]: event.target.valueAsNumber } } } })} /></label>)}
       </fieldset>)}
       <button className="secondary primary" disabled={busy}>Save backend policies</button>
     </form>}

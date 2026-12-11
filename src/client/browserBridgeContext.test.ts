@@ -53,6 +53,26 @@ test("does not treat unrelated or incomplete JSON as browser context", () => {
   assert.equal(parseBrowserBridgeContext(JSON.stringify({ ...context, "extension-context-key": "" })), null);
 });
 
+test("parses embedded iframe contexts when frameId and HTTP(S) tabUrl are present", () => {
+  for (const url of ["about:srcdoc", "about:srcdoc#map", "about:blank", "blob:http://127.0.0.1:8184/frame-1"]) {
+    const embedded = {
+      ...context,
+      url,
+      frameId: 12,
+      tabUrl: "http://127.0.0.1:8184/__bdd/#explore&tab=patch",
+      title: ""
+    };
+    const parsed = parseBrowserBridgeContext(JSON.stringify(embedded));
+    assert.deepEqual(parsed, embedded);
+    assert.equal(browserBridgeContextTitle(parsed!), "127.0.0.1:8184");
+  }
+
+  assert.equal(parseBrowserBridgeContext(JSON.stringify({ ...context, url: "about:srcdoc" })), null);
+  assert.equal(parseBrowserBridgeContext(JSON.stringify({ ...context, url: "about:srcdoc", frameId: 0, tabUrl: "http://127.0.0.1:8184/" })), null);
+  assert.equal(parseBrowserBridgeContext(JSON.stringify({ ...context, url: "about:srcdoc", frameId: 12, tabUrl: "file:///tmp/page" })), null);
+  assert.equal(parseBrowserBridgeContext(JSON.stringify({ ...context, url: "javascript:alert(1)", frameId: 12, tabUrl: "http://127.0.0.1:8184/" })), null);
+});
+
 test("preserves version 2 React source references in context attachments", () => {
   const payload = {
     ...context,

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { AUTO_MODEL_ORDER } from "../modelCatalog";
 import { AUTO_CONTEXT_MAX_CHARS, AUTO_PROMPT_MAX_CHARS, buildAutoModelState, selectAutoModel, shouldEnableAutoModel } from "./autoModelSelector";
 import { createDecisionPolicy } from "./decision/policy";
 import { fakeBackend } from "./decision/fake";
@@ -47,8 +48,32 @@ test("empty sessions and long unsummarised histories still produce bounded usabl
 const fake = (answers: Record<string, DecisionAnswer>): Decision => createDecisionPolicy({
   backends: [fakeBackend(answers)], policy: () => ({ order: ["fake"], threshold: {} })
 });
-const answers = (model = "gpt-6-sol", effort = "high", confidence = 0.9): Record<string, DecisionAnswer> => ({
+const [lightTierModel, highTierModel, highestTierModel] = AUTO_MODEL_ORDER;
+const answers = (model: string = highTierModel, effort = "high", confidence = 0.9): Record<string, DecisionAnswer> => ({
   model: { kind: "choice", choice: model, confidence }, effort: { kind: "choice", choice: effort, confidence }
+});
+
+test("actor and Managed Auto resolve effort on the final selected model", async () => {
+  for (const [model, workload, actorEffort, confidence, expected] of [
+    [lightTierModel, "mechanical", undefined, 0.9, "low"],
+    [lightTierModel, "mechanical", "minimal", 0.9, "low"],
+    [lightTierModel, "mechanical", "high", 0.9, "high"],
+    [highTierModel, "reasoning", undefined, 0.9, "medium"],
+    [highTierModel, "deep_reasoning", undefined, 0.9, "high"],
+    [highTierModel, "deep_reasoning", "max", 0.9, "max"],
+    [highTierModel, "deep_reasoning", undefined, 0.2, "xhigh"]
+  ] as const) {
+    const selection = await selectAutoModel({ state: "work", taskEffortPolicy: { actorEffort }, decide: fake({
+      model: { kind: "choice", choice: model, confidence },
+      workload_kind: { kind: "choice", choice: workload, confidence }
+    }) });
+    assert.equal(selection.effort, expected);
+    assert.equal(selection.model, confidence < 0.3 ? highestTierModel : model);
+  }
+  const custom = await selectAutoModel({ state: "work", taskEffortPolicy: { actorEffort: "high" },
+    customRulesEnabled: true, customRules: { [highTierModel]: { enabled: true, condition: "Known edit", efforts: ["low"] } },
+    decide: fake({ model: answers()["model"], [`effort_${highTierModel}`]: { kind: "choice", choice: "low", confidence: 0.9 } }) });
+  assert.equal(custom.effort, "low");
 });
 
 test("model selection sends independent choices through Decision and preserves routing instructions", async () => {
@@ -58,14 +83,14 @@ test("model selection sends independent choices through Decision and preserves r
     const model = req.questions.find(q => q.id === "model");
     assert.equal(model?.kind, "choice");
     if (model?.kind !== "choice") throw new Error("missing model choice");
-    assert.deepEqual(Object.keys(model.options), ["gpt-6-luna", "gpt-6-sol", "gpt-6-astra"]);
+    assert.deepEqual(Object.keys(model.options), [lightTierModel, highTierModel, highestTierModel]);
     assert.match(model.instructions, /Routine terminal execution/);
     assert.match(model.instructions, /來回無進展都升級/);
     assert.match(model.instructions, /Any prompt work, even a small wording change, requires at least the Sol\/Opus tier and never Luna/);
-    assert.match(model.options["gpt-6-luna"], /never a Luna task, however small/);
-    return fake(answers("gpt-6-astra", "ultra"))(req);
+    assert.match(model.options[lightTierModel], /never a Luna task, however small/);
+    return fake(answers(highestTierModel, "ultra"))(req);
   } });
-  assert.equal(result.model, "gpt-6-astra");
+  assert.equal(result.model, highestTierModel);
   assert.equal(result.effort, "ultra");
   assert.equal(result.backend, "fake");
 });
@@ -74,46 +99,46 @@ test("custom models constrain both model and effort, including low-confidence up
   const result = await selectAutoModel({
     state: "task", customRulesEnabled: true,
     customRules: {
-      "gpt-6-luna": { enabled: true, efforts: ["max"], condition: "" },
-      "gpt-6-astra": { enabled: true, efforts: ["low"], condition: "Hard tasks" }
+      [lightTierModel]: { enabled: true, efforts: ["max"], condition: "" },
+      [highestTierModel]: { enabled: true, efforts: ["low"], condition: "Hard tasks" }
     },
     decide: async req => {
       const q = req.questions.find(q => q.id === "model");
       assert.ok(q?.kind === "choice");
-      assert.deepEqual(Object.keys(q.options), ["gpt-6-luna", "gpt-6-astra"]);
+      assert.deepEqual(Object.keys(q.options), [lightTierModel, highestTierModel]);
       return fake({
-        model: { kind: "choice", choice: "gpt-6-luna", confidence: 0.1 },
-        "effort_gpt-6-luna": { kind: "choice", choice: "max", confidence: 0.9 },
-        "effort_gpt-6-astra": { kind: "choice", choice: "low", confidence: 0.9 }
+        model: { kind: "choice", choice: lightTierModel, confidence: 0.1 },
+        [`effort_${lightTierModel}`]: { kind: "choice", choice: "max", confidence: 0.9 },
+        [`effort_${highestTierModel}`]: { kind: "choice", choice: "low", confidence: 0.9 }
       })(req);
     }
   });
-  assert.equal(result.model, "gpt-6-astra");
+  assert.equal(result.model, highestTierModel);
   assert.equal(result.effort, "low");
 });
 
 test("low confidence upgrades one tier and non-Astra models keep high effort floor", async () => {
-  for (const [chosen, expected] of [["gpt-6-luna", "gpt-6-sol"], ["gpt-6-sol", "gpt-6-astra"], ["gpt-6-astra", "gpt-6-astra"]]) {
+  for (const [chosen, expected] of [[lightTierModel, highTierModel], [highTierModel, highestTierModel], [highestTierModel, highestTierModel]]) {
     const result = await selectAutoModel({ state: "task", decide: fake(answers(chosen, "high", 0.1)) });
     assert.equal(result.model, expected);
     assert.match(result.reason, /upgraded/);
   }
-  for (const model of ["gpt-6-luna", "gpt-6-sol", "gpt-6-astra"]) {
+  for (const model of [lightTierModel, highTierModel, highestTierModel]) {
     for (const effort of ["low", "medium", "high", "xhigh", "max", "ultra"]) {
       const result = await selectAutoModel({ state: "task", decide: fake(answers(model, effort)) });
-      assert.equal(result.effort, model !== "gpt-6-astra" && ["low", "medium"].includes(effort) ? "high" : effort);
+      assert.equal(result.effort, model !== highestTierModel && ["low", "medium"].includes(effort) ? "high" : effort);
     }
   }
 });
 
 test("unavailable or malformed decisions retain the previous setting without leaking task data", async () => {
   const unavailable: Decision = async () => ({ ok: false, attempts: [{ backend: "fake", reason: "not_configured" }] });
-  for (const decide of [unavailable, fake(answers("__proto__")), fake(answers("gpt-6-sol", "bad")), fake(answers("gpt-6-sol", "high", 3))]) {
+  for (const decide of [unavailable, fake(answers("__proto__")), fake(answers(highTierModel, "bad")), fake(answers(highTierModel, "high", 3))]) {
     const result = await selectAutoModel({ state: "PRIVATE TASK", fallback: { model: "gpt-6-sol", effort: "xhigh" }, decide });
     assert.equal(result.provider, "fallback");
-    assert.equal(result.model, "gpt-6-sol");
+    assert.equal(result.model, highTierModel);
     assert.equal(result.effort, "xhigh");
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE TASK/);
   }
-  assert.equal((await selectAutoModel({ state: "", decide: unavailable })).model, "gpt-6-luna");
+  assert.equal((await selectAutoModel({ state: "", decide: unavailable })).model, lightTierModel);
 });

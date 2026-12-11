@@ -1,0 +1,31 @@
+/* Antigravity accounts (AgyAccountsSection.tsx) */
+.agy-accounts-section {
+  display: grid;
+  max-height: min(420px, 50vh);
+  overflow-y: auto;
+  border-top: 1px solid #cbd5e1;
+  background: #ffffff;
+}
+
+.agy-accounts-header {
+  display: grid;
+  gap: 2px;
+  padding: 10px 13px;
+  border-left: 3px solid #2563eb;
+  border-bottom: 1px solid #e2e8f0;
+  background: #eff6ff;
+}
+
+.agy-accounts-header strong {
+  color: #334155;
+  font-size: 12px;
+}
+
+.agy-accounts-header small {
+  color: #64748b;
+  font-size: 10px;
+}
+
+.agy-account-card[data-selected="true"] {
+  border-left-color: #2563eb;
+}

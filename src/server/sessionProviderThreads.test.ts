@@ -6,6 +6,7 @@ import test from "node:test";
 import { SessionStore, type SessionTurnRecord } from "./sessionStore";
 import { openPostgresSessionConnection, postgresSchemaFromStoreId } from "./sessionDb";
 import { buildProviderHandoff, withProviderHandoff, type ProviderThreadScope } from "./sessionProviderThreads";
+import { previousFreehandTurn, validateFreehandChatRequest } from "./freehandChatRequest";
 
 const codex: ProviderThreadScope = { provider: "codex", nativeHome: "/codex", cwd: "/repo", accountId: "codex-account" };
 const claude: ProviderThreadScope = { provider: "claude", nativeHome: "/claude", cwd: "/repo", accountId: "claude-account" };
@@ -34,6 +35,9 @@ test("Codex → Claude → Codex → Claude retains both threads and hands off o
     assert.equal(await store.getSessionProviderThread({ ...claude, sessionId: "session", legacyThreadId: "codex-a" }), null);
     await start(store, "t2", claude);
     await finish(store, "t2", claude, "claude:b");
+    assert.equal(await store.sessionHasCodexTurnInThread("session", "codex-a"), true);
+    assert.equal(await store.sessionHasCodexTurnInThread("session", "claude:b"), false);
+    assert.equal(await store.sessionHasCodexTurnInThread("other-session", "codex-a"), false);
     await start(store, "t3", claude);
     const same = await store.getSessionProviderThread({ ...claude, sessionId: "session" });
     assert.equal(buildProviderHandoff({ thread: same!, turns: await store.listSessionTurns("session"), currentTurnId: "t3" }), undefined);
@@ -70,6 +74,41 @@ test("Codex → Claude → Codex → Claude retains both threads and hands off o
     assert.equal((await store.getSessionTurn("t1"))?.nativeThreadId, "codex-a");
     assert.equal(await store.getSessionProviderThread({ ...claude, sessionId: "session", nativeHome: "/other-account", legacyThreadId: "claude:b" }), null);
     assert.equal(await store.getSessionProviderThread({ ...codex, sessionId: "session", cwd: "/other-project", legacyThreadId: "codex-a" }), null);
+  } finally { await store.close(); }
+});
+
+test("switching the same GPT between Codex and FreeHand keeps each conversation and its queued harness across restart", async () => {
+  const path = resolve(mkdtempSync(resolve(tmpdir(), "threadex-freehand-routing-")), "db");
+  let store = new SessionStore(path);
+  await store.ready();
+  try {
+    await store.upsertSession({ id: "session" });
+    await start(store, "codex-turn", codex);
+    const request = { sessionId: "session", userInput: "Request codex-turn", agentResponse: "", tokenIn: 0, tokenOut: 0,
+      requestMetadata: { chatgptHarness: "freehand", model: "gpt-6-sol", modelReasoningEffort: "high" } };
+    assert.throws(() => validateFreehandChatRequest(request.requestMetadata), /FreeHand preview is disabled/);
+    validateFreehandChatRequest({ model: "gpt-6-sol" });
+    const queued = await store.claimSessionTurn({ ...request, id: "preview" });
+    assert.equal(queued.disposition, "queued");
+    await finish(store, "codex-turn", codex, "codex-native");
+    assert.equal((await store.claimPendingSessionTurn("preview", "session", "/tmp/preview")).disposition, "started");
+    await store.recordSessionTurnEvent({ id: "old-adapter", sessionId: "session", turnId: "preview", eventName: "freehand.session",
+      payload: { nativeSessionId: "isolated-preview-native" } });
+    assert.equal(await store.getFreehandSessionId("session", "preview"), undefined);
+    await store.recordSessionTurnEvent({ id: "acp-new", sessionId: "session", turnId: "preview", eventName: "freehand.session",
+      payload: { nativeSessionId: "preview-native", transport: "native-acp" } });
+    await store.updateSessionTurn({ id: "preview", status: "done", runnerExitCode: 0, agentResponse: "FreeHand reply", tokenIn: 0, tokenOut: 0 });
+    await store.close();
+    store = new SessionStore(path);
+    await store.ready();
+    const turns = await store.listSessionTurns("session");
+    assert.equal(previousFreehandTurn(turns, "next", "gpt-6-sol", "high"), "preview");
+    assert.equal(previousFreehandTurn(turns, "next", "gpt-6-sol", "low"), undefined);
+    assert.equal(await store.getFreehandSessionId("session", "preview"), "preview-native");
+    assert.equal(await store.getFreehandSessionId("other", "preview"), undefined);
+    const native = await store.getSessionProviderThread({ ...codex, sessionId: "session" });
+    assert.equal(native?.threadId, "codex-native");
+    assert.match(buildProviderHandoff({ thread: native!, turns, currentTurnId: "next" })!, /FreeHand reply/);
   } finally { await store.close(); }
 });
 

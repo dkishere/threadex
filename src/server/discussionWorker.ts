@@ -4,7 +4,8 @@ import { DiscussionJobs, readJobJson, writeJobJson, type DiscussionJob } from ".
 import { RoundtableService } from "./roundtableService";
 import { SessionStore } from "./sessionStore";
 import { answerSessionQuestion, stopSessionQuestionRunners } from "./sessionQuestion";
-import { isClaudeModel } from "../modelCatalog";
+import { sideChatJobAttachments } from "./sideChatAttachments";
+import { modelProvider } from "../modelCatalog";
 import { normalizeModelTokenUsage } from "./modelTokenUsage";
 import { DomainActorService } from "./domainActorService";
 import { DomainActorStore } from "./domainActorStore";
@@ -108,16 +109,22 @@ try {
     const accountId = session.accountId ?? (await store.getActiveAccount(session.workspaceId))?.id ?? null;
     const auth = accountId ? await store.getAccountAuth(accountId) : null;
     const input = job.payload;
+    const attachments = sideChatJobAttachments(new DiscussionJobs(resolve(directory, "../..")), job);
+    if ((input.attachments?.length || input.attachmentSourceJobId) && (!attachments.length || attachments.some(attachment => !existsSync(attachment.path)))) {
+      throw new Error("The saved Side Chat attachments are unavailable.");
+    }
     const result = await answerSessionQuestion({ question: input.question, context: { session }, workspace,
-      serverUrl: input.serverUrl, model: input.model, reasoningEffort: input.reasoningEffort,
-      authRaw: auth?.authRaw, signal: controller.signal, room: input.room,
-      resolveClaudeConfigDir: async () => (await store.resolveClaudeAccount({ workspaceId: session.workspaceId, sessionId: session.id }))?.configDir ?? null });
+      serverUrl: input.serverUrl, model: input.model, reasoningEffort: input.reasoningEffort, fastMode: input.fastMode,
+      authRaw: auth?.authRaw, signal: controller.signal, room: input.room, attachments,
+      resolveClaudeConfigDir: async () => (await store.resolveClaudeAccount({ workspaceId: session.workspaceId, sessionId: session.id }))?.configDir ?? null,
+      resolveAgyConfigDir: async () => (await store.resolveAgyAccount?.({ workspaceId: session.workspaceId, sessionId: session.id }))?.configDir ?? null,
+      resolveKiroConfigDir: async () => (await store.resolveKiroAccount({ workspaceId: session.workspaceId, sessionId: session.id }))?.configDir ?? null });
     controller.signal.throwIfAborted();
     await store.recordSessionSideChat({ ...input.record, id: job.id, sessionId: session.id, workspaceId: session.workspaceId,
       question: input.question, answer: result.answer, model: result.model });
     try {
       await usage({ id: `background:session_question:${job.id}`, task: "session_question", sessionId: session.id,
-        workspaceId: session.workspaceId, accountId: isClaudeModel(result.model) ? null : accountId, model: result.model, usage: result.usage });
+        workspaceId: session.workspaceId, accountId: modelProvider(result.model) !== "codex" ? null : accountId, model: result.model, usage: result.usage });
     } catch (error) { console.warn("Side-chat usage:", error); }
   }
   if (job.kind !== "consultant") writeJobJson(resolve(directory, "state.json"), { status: stopping ? "stopped" : "done" });

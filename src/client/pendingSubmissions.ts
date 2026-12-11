@@ -1,13 +1,20 @@
 const PREFIX = "threadex.pending-submission.v1:";
 export const PENDING_SUBMISSIONS_CHANGED = "threadex-pending-submissions-changed";
-const sendingSubmissions = new Map<string, string | null>();
+const sendingSubmissions = new Map<string, { sessionId: string | null; checkingDelivery?: boolean }>();
 
 export function isSubmissionSending(sessionId: string | null) {
-    return [...sendingSubmissions.values()].includes(sessionId);
+    return [...sendingSubmissions.values()].some(submission => submission.sessionId === sessionId);
 }
 
 export function beginSubmission(id: string, sessionId: string | null) {
-    sendingSubmissions.set(id, sessionId);
+    sendingSubmissions.set(id, { sessionId });
+    changed();
+}
+
+export function markSubmissionCheckingDelivery(id: string) {
+    const submission = sendingSubmissions.get(id);
+    if (!submission || submission.checkingDelivery) return;
+    submission.checkingDelivery = true;
     changed();
 }
 
@@ -37,8 +44,10 @@ export function recordSubmissionError(id: string, error: string) {
 
 export function unconfirmedPrompts(sessionId: string | null, storedTurnIds: readonly string[]) {
     const stored = new Set(storedTurnIds);
+    const sending = isSubmissionSending(sessionId);
     return readPendingSubmissions().filter(entry => entry.sessionId === sessionId &&
-        entry.kind === "prompt" && !stored.has(entry.turnId));
+        entry.kind === "prompt" && !stored.has(entry.turnId) &&
+        (!sending || sendingSubmissions.get(entry.id)?.checkingDelivery));
 }
 
 function changed() {
@@ -81,7 +90,7 @@ export function removePendingSubmission(id: string) {
 }
 
 const STARTED_MESSAGES = new Set([
-    "Prompt runner started", "Codex session ready", "Retrying pending Codex turn",
+    "Prompt runner started", "Codex session ready", "Retrying pending Codex turn", "FreeHand preview runner started",
     "Reconnected to prompt runner", "Reconnected to pending prompt runner", "Loaded prompt runner log"
 ]);
 

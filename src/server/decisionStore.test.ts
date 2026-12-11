@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { SessionStore } from "./sessionStore";
 import { AutoModelSettings } from "./autoModelSettings";
+import { AUTO_MODEL_ORDER } from "../modelCatalog";
 import { createDecisionService, decisionKey } from "./decision/service";
 import type { DecisionRequest } from "./decision/types";
 import type { DecisionAudit } from "./decision/policy";
@@ -36,7 +37,7 @@ test("Decision records and token usage survive reopening and retain the first re
     assert.equal(rows.rows.length, 1);
     assert.equal(rows.rows[0].total_tokens, 16);
     assert.doesNotMatch(JSON.stringify(rows.rows), /PRIVATE STATE/);
-    assert.equal((await reopened.getAutoModelSelection("turn"))?.model, "gpt-6-sol");
+    assert.equal((await reopened.getAutoModelSelection("turn"))?.model, AUTO_MODEL_ORDER[1]);
     assert.equal((await reopened.listSessionAutoModelProviders("session")).turn.provider, "openai");
   } finally { await reopened.close(); }
 });
@@ -55,7 +56,7 @@ test("Auto retry retains within-turn upgrades after interruption/reopen while a 
       await store.recordSessionTurnEvent({ sessionId, turnId: sessionId, eventName: "auto_model.selected", payload: original });
       await store.selectSessionAutoModel({ sessionId, ...original });
       const upgrade = await store.upgradeSessionAutoModel({ sessionId, model: "gpt-6-astra", effort: "max" });
-      if (sessionId === "recorded") await store.recordSessionTurnEvent({ sessionId, turnId: sessionId, eventName: "auto_model.upgraded", payload: { ...upgrade, reason: "Complex task" } });
+      if (sessionId === "recorded") await store.recordSessionTurnEvent({ sessionId, turnId: sessionId, eventName: "auto_model.upgraded", payload: { ...upgrade, model: "gpt-6-astra", reason: "Complex task" } });
     }
   } finally { await store.close(); }
   const reopened = new SessionStore(path);
@@ -64,15 +65,15 @@ test("Auto retry retains within-turn upgrades after interruption/reopen while a 
     for (const sessionId of ["recorded", "missing-event"]) {
       const prior = await reopened.getAutoModelSelection(sessionId);
       assert.ok(prior);
-      assert.equal(prior.model, sessionId === "recorded" ? "gpt-6-astra" : "gpt-6-luna");
+      assert.equal(prior.model, sessionId === "recorded" ? AUTO_MODEL_ORDER[2] : AUTO_MODEL_ORDER[0]);
       const before = await reopened.getSessionAutoModel(sessionId);
       const retried = await reopened.selectSessionAutoModel({ sessionId, ...prior, preserveUpgrades: true });
-      assert.equal(retried.model, "gpt-6-astra");
+      assert.equal(retried.model, AUTO_MODEL_ORDER[2]);
       assert.equal(retried.effort, "max");
       assert.equal(retried.revision, before.revision, "replay does not create a new selection revision");
       // Covers an upgrade between reading the selection and applying it on retry.
       const staleReplay = await reopened.selectSessionAutoModel({ sessionId, ...original, preserveUpgrades: true });
-      assert.equal(staleReplay.model, "gpt-6-astra");
+      assert.equal(staleReplay.model, AUTO_MODEL_ORDER[2]);
       assert.equal(staleReplay.effort, "max");
       assert.equal(await reopened.getAutoModelSelection(`${sessionId}-new-turn`), null);
       const fresh = await reopened.selectSessionAutoModel({ sessionId, ...original, preserveUpgrades: false });

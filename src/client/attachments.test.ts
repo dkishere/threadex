@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isKnownTextAttachment, normalizeStoredUserInput } from "./attachments";
+import { browserBridgeContextFromAttachment, extractInlineContextAttachments, isKnownTextAttachment, normalizeStoredUserInput, turnIssueContextFromAttachment } from "./attachments";
+import { buildTurnIssueCopyPayload } from "./turnIssueCopy";
 
 test("normalizes native attachment summaries into stored attachment cards", () => {
   const result = normalizeStoredUserInput(
@@ -40,4 +41,44 @@ test("recognizes text attachments by MIME type or known file extension", () => {
   assert.equal(isKnownTextAttachment(attachment("Dockerfile")), true);
   assert.equal(isKnownTextAttachment(attachment("photo.png", "image/png")), false);
   assert.equal(isKnownTextAttachment(attachment("archive.zip", "application/zip")), false);
+});
+
+test("extracts leading inline Browser Bridge and Threadex issue context JSON into attachments", () => {
+  const browserContext = {
+    kind: "browser-bridge-context",
+    tabId: 609629219,
+    url: "http://localhost:5173/?workspaceId=default",
+    title: "(2) Threadex",
+    selector: "div.side-chat-messages > section:nth-of-type(8) > div > div > p:nth-of-type(1)",
+    "extension-context-key": "codex-browser-bridge:context:609629219:abc"
+  };
+  const extracted = extractInlineContextAttachments(
+    `${JSON.stringify(browserContext)}\n\nPlease inspect this element`,
+    "side-chat:round-1"
+  );
+
+  assert.equal(extracted.text, "Please inspect this element");
+  assert.equal(extracted.attachments.length, 1);
+  assert.equal(extracted.attachments[0]?.name, "browser-bridge-context-609629219.json");
+  assert.deepEqual(browserBridgeContextFromAttachment(extracted.attachments[0]!), browserContext);
+
+  const issueContext = buildTurnIssueCopyPayload({
+    id: "codex-session-1",
+    workspaceId: "default",
+    sessionId: "tx_1",
+    turnId: "turn-1",
+    issueKey: 2,
+    issue: "Inline issue JSON",
+    solution: null
+  });
+  const extractedIssue = extractInlineContextAttachments(JSON.stringify(issueContext), "side-chat:round-2");
+  assert.equal(extractedIssue.text, "");
+  assert.equal(extractedIssue.attachments.length, 1);
+  assert.deepEqual(turnIssueContextFromAttachment(extractedIssue.attachments[0]!), issueContext);
+
+  const unrelated = '{"kind":"other","foo":"bar"}\nkeep me';
+  assert.deepEqual(extractInlineContextAttachments(unrelated, "side-chat:round-3"), {
+    text: unrelated,
+    attachments: []
+  });
 });

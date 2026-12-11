@@ -25,6 +25,7 @@ export function steerSegmentFromMessage(ctx, message) {
         createdAt: message.createdAt,
         attachments: message.attachments,
         forcePlan: message.forcePlan,
+        ...(message.origin ? { origin: message.origin } : {}),
         ...(message.pending ? { pending: true } : {})
     };
 
@@ -459,7 +460,7 @@ export function TimelineEntries(ctx, { entries, anchorPrefix, groupPlanSteps = t
                 return (_jsx(MarkdownContent, { className: "message-text", id: anchorId, children: entry.text }, entry.id));
             }
             if (entry.kind === "steer") {
-                return _jsx(SteerEvent, { attachments: entry.attachments, forcePlan: entry.forcePlan, id: anchorId, pending: entry.pending, text: entry.text }, entry.id);
+                return _jsx(SteerEvent, { attachments: entry.attachments, forcePlan: entry.forcePlan, id: anchorId, origin: entry.origin, pending: entry.pending, text: entry.text }, entry.id);
             }
             if (entry.kind === "action_group") {
                 return _jsx(ActionGroup, { groupType: entry.groupType, id: anchorId, items: entry.items, sessionId: sessionId }, entry.id);
@@ -686,7 +687,7 @@ export function compactTimelineEntries(ctx, segments) {
             continue;
         }
         if (segment.type === "steer") {
-            entries.push({ kind: "steer", id: segment.id, text: segment.text, attachments: segment.attachments, forcePlan: segment.forcePlan, pending: segment.pending === true });
+            entries.push({ kind: "steer", id: segment.id, text: segment.text, attachments: segment.attachments, forcePlan: segment.forcePlan, origin: segment.origin, pending: segment.pending === true });
             index += 1;
             continue;
         }
@@ -872,9 +873,10 @@ export function ActionGroup(ctx, { id, groupType, items, sessionId }) {
 
 }
 
-export function SteerEvent(ctx, { id, text, attachments, forcePlan, pending = false }) {
+export function SteerEvent(ctx, { id, text, attachments, forcePlan, origin, pending = false }) {
     const { AttachmentList, MarkdownContent, _jsx, _jsxs } = ctx;
-    return (_jsxs("section", { className: pending ? "steer-event pending" : "steer-event", id: id, "aria-busy": pending || undefined, children: [text && _jsx(MarkdownContent, { children: text }), attachments && attachments.length > 0 && _jsx(AttachmentList, { attachments: attachments }), pending && _jsx("small", { className: "steer-event-status", role: "status", children: "Sending steer…" })] }));
+    const isSideChat = origin === "side-chat";
+    return (_jsxs("section", { className: `steer-event${pending ? " pending" : ""}${isSideChat ? " side-chat" : ""}`, id: id, "aria-busy": pending || undefined, children: [isSideChat && _jsx("div", { className: "steer-event-header", children: _jsx("span", { className: "steer-event-origin", children: "Side Chat steer" }) }), text && _jsx(MarkdownContent, { children: text }), attachments && attachments.length > 0 && _jsx(AttachmentList, { attachments: attachments }), pending && _jsx("small", { className: "steer-event-status", role: "status", children: "Sending steer…" })] }));
 
 }
 

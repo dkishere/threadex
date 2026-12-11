@@ -431,96 +431,42 @@ test("keeps every compact gear selector active and submits supported model slugs
   });
 });
 
-authenticatedTest("keeps workspace gears shared and persists independent Fast mode through switching, reload and submission", async ({ page, request }) => {
+authenticatedTest("legacy sessions keep workspace gear defaults while Fast Mode overrides apply to the current session view", async ({ page, request }) => {
   const localSession = scenarioSessions.modelGears;
-  expect(localSession.id.startsWith("local_")).toBe(true);
   await selectSession(request, localSession.id);
+  const sends: Array<Record<string, unknown>> = [];
+  await page.route("**/api/chat", async route => {
+    sends.push(route.request().postDataJSON());
+    await route.fulfill({ status: 200, contentType: "text/event-stream",
+      body: 'event: done\ndata: {"ok":true}\n\n' });
+  });
 
   await page.goto(`/?workspaceId=default&sessionId=${localSession.id}`);
-  await expect(page.locator(`.session-row[data-session-id="${localSession.id}"]`)).toHaveAttribute("data-active", "true");
+  const config = page.getByRole("button", { name: "Configure model gears" });
+  const fastMode = page.getByRole("switch", { name: "Fast Mode", exact: true });
+  const readWorkspaceGearPreferences = async () => {
+    const response = await request.get(`${apiBaseUrl}/api/sessions/${encodeURIComponent(localSession.id)}/snapshot`);
+    expect(response.ok()).toBe(true);
+    return (await response.json()).modelPreferences;
+  };
+  const originalPreferences = await readWorkspaceGearPreferences();
+  await expect(fastMode).not.toBeChecked();
+  await config.click();
+  const gearMenu = page.locator("#main-composer-gear-menu");
+  await expect(gearMenu).toBeVisible();
+  await expect(gearMenu.getByRole("switch")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await fastMode.click();
+  await expect(fastMode).toBeChecked();
 
-  await page.getByRole("button", { name: "Configure model gears" }).click();
-  const gearRadios = page.locator('aside[aria-label="Model gears"] .composer-gear-radio');
-  const gear2Model = page.getByLabel("Gear 2 model", { exact: true });
-  const gear2Effort = page.getByLabel("Gear 2 effort", { exact: true });
-  const gear3Model = page.getByLabel("Gear 3 model", { exact: true });
-  const gear3Effort = page.getByLabel("Gear 3 effort", { exact: true });
-  const gear1Fast = page.getByRole("switch", { name: "Gear 1 fast mode", exact: true });
-  const gear2Fast = page.getByRole("switch", { name: "Gear 2 fast mode", exact: true });
-  const gear3Fast = page.getByRole("switch", { name: "Gear 3 fast mode", exact: true });
-  await expect(page.locator('#main-composer-gear-menu [role="switch"]')).toHaveCount(6);
-
-  await expect(gear2Model).toHaveValue("gpt-6-luna");
-  await expect(gear2Effort).toHaveValue("xhigh");
-  await expect(gear3Model).toHaveValue("gpt-5.4");
-  await expect(gear3Effort).toHaveValue("medium");
-  await expect(gearRadios.nth(1)).toHaveAttribute("data-active", "true");
-
-  await gear3Model.selectOption("gpt-6-sol");
-  await gear3Effort.selectOption("high");
-  await gear3Fast.click();
-  await page.getByRole("button", { name: "Activate gear 3" }).click();
-
-  await expect(gear2Model).toHaveValue("gpt-6-luna");
-  await expect(gear2Effort).toHaveValue("xhigh");
-  await expect(gear3Model).toHaveValue("gpt-6-sol");
-  await expect(gear3Effort).toHaveValue("high");
-  await expect(gear3Fast).toHaveAttribute("aria-checked", "true");
-  await expect(gear1Fast).toHaveAttribute("aria-checked", "false");
-  await expect(gear2Fast).toHaveAttribute("aria-checked", "false");
-  await expect(gearRadios.nth(2)).toHaveAttribute("data-active", "true");
-  await page.getByRole("button", { name: "Activate gear 2" }).click();
-  await expect(gear2Fast).toHaveAttribute("aria-checked", "false");
-  await expect(page.locator('button[aria-controls="main-composer-gear-menu"]')).not.toHaveAttribute("data-fast-mode", "true");
-  await page.getByRole("button", { name: "Activate gear 3" }).click();
-
-  await expect.poll(async () => {
-    const response = await request.get(
-      `${apiBaseUrl}/api/sessions/${encodeURIComponent(localSession.id)}/snapshot`
-    );
-    const preferences = (await response.json()).modelPreferences;
-    return { ...preferences, gearProfiles: preferences.gearProfiles.slice(0, 3) };
-  }).toMatchObject({
-    gearProfiles: [
-      { model: "gpt-6-luna", effort: "low", fastMode: false },
-      { model: "gpt-6-luna", effort: "xhigh", fastMode: false },
-      { model: "gpt-6-sol", effort: "high", fastMode: true }
-    ],
-    activeGearIndex: 2
-  });
-
-  await page.locator(`.session-row[data-session-id="${scenarioSessions.bootstrap.id}"]`).dispatchEvent("click");
-  await expect(page.locator(`.session-row[data-session-id="${scenarioSessions.bootstrap.id}"]`)).toHaveAttribute("data-active", "true");
-  await page.locator(`.session-row[data-session-id="${localSession.id}"]`).dispatchEvent("click");
-  await expect(page.locator(`.session-row[data-session-id="${localSession.id}"]`)).toHaveAttribute("data-active", "true");
-
-  await expect(gear2Model).toHaveValue("gpt-6-luna");
-  await expect(gear2Effort).toHaveValue("xhigh");
-  await expect(gear3Model).toHaveValue("gpt-6-sol");
-  await expect(gear3Fast).toHaveAttribute("aria-checked", "true");
-  await expect(gear3Effort).toHaveValue("high");
-  await expect(gearRadios.nth(2)).toHaveAttribute("data-active", "true");
+  await page.getByRole("textbox", { name: "Message" }).fill("Use Fast Mode for this turn");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => sends[0]).toMatchObject({ model: "gpt-6-luna", modelReasoningEffort: "xhigh", fastMode: true });
+  expect(await readWorkspaceGearPreferences()).toEqual(originalPreferences);
 
   await page.reload();
-  await page.getByRole("button", { name: "Configure model gears" }).click();
-  await expect(gear3Fast).toHaveAttribute("aria-checked", "true");
-  await expect(gear1Fast).toHaveAttribute("aria-checked", "false");
-  await expect(gear2Fast).toHaveAttribute("aria-checked", "false");
-
-  let submittedFastMode: boolean | null = null;
-  await page.route("**/api/chat", async (route) => {
-    submittedFastMode = route.request().postDataJSON().fastMode;
-    await route.fulfill({ status: 200, contentType: "text/event-stream; charset=utf-8",
-      body: "event: done\ndata: {\"ok\":true}\n\n" });
-  });
-  await page.getByRole("textbox", { name: "Message" }).fill("Use Gear 3 Fast mode");
-  await page.getByRole("button", { name: "Send", exact: true }).click();
-  await expect.poll(() => submittedFastMode).toBe(true);
-  await page.getByRole("button", { name: "Configure model gears" }).click();
-  await page.getByRole("button", { name: "Activate gear 1" }).click();
-  await page.getByRole("textbox", { name: "Message" }).fill("Use Gear 1 standard mode");
-  await page.getByRole("button", { name: "Send", exact: true }).click();
-  await expect.poll(() => submittedFastMode).toBe(false);
+  await expect(fastMode).not.toBeChecked();
+  await expect(page.locator('input[name="main-composer-gear-active"]:checked')).toHaveAttribute("id", "main-composer-gear-2");
 });
 
 test("keeps Auto selected across sessions and submits a Luna high per-session start", async ({ page, request }) => {

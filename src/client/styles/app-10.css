@@ -4,9 +4,39 @@
 
 .composer-bar {
   display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
   align-items: center;
+  align-content: center;
   gap: 2px;
   min-width: 0;
+  min-height: var(--composer-minimum-toolbar-height);
+  padding: 0 10px;
+}
+
+.composer-bar > :last-child {
+  margin-inline-start: auto;
+}
+
+.composer-fast-mode[aria-checked="true"] {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+@container composer (max-width: 500px) {
+  .composer-bar {
+    gap: 1px;
+    padding-inline: 4px;
+  }
+
+  .composer-bar > .composer-fill {
+    min-width: 0;
+  }
+
+  .composer-bar > :is(.composer-icon, .send-button):not(:has(> span)) {
+    width: 25px;
+    height: 28px;
+  }
 }
 
 .composer-icon input[type="file"] {

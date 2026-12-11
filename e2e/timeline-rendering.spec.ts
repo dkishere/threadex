@@ -20,8 +20,15 @@ test("a long turn skips old cards and mounts hidden output only on expansion", a
   });
   expect(result.reads).toBe(0);
   expect(result.stableLink).toBe(true);
+  await expect(page.locator(".structured-comment-time")).toHaveCount(0);
   await comments.first().locator("summary").first().click();
   await expect(comments.first().locator(".structured-comment-detail")).toContainText("Detail 0");
+  await expect(comments.first().locator(".structured-comment-time")).toHaveText(/^Sent .+/);
+  await expect(comments.first().locator(".structured-comment-time")).toHaveAttribute("datetime", "2026-11-26T13:46:33.123Z");
+  await comments.nth(1).locator("summary").first().click();
+  await expect(comments.nth(1).locator(".structured-comment-detail")).toContainText("Detail 1");
+  await expect(comments.nth(1).locator(".structured-comment-time")).toHaveCount(0);
+  await comments.nth(1).locator("summary").first().click();
   await expect(comments.first().locator(".command-output")).toHaveCount(0);
   await comments.first().locator(".command-row").click();
   await expect(comments.first().locator(".command-output")).toContainText("Output 0");

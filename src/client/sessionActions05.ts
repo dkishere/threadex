@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { normalizeModelEffort } from "../modelCatalog";
+import { classifyComposerPaste, createBrowserBridgeContextFile, createTurnIssueContextFile } from "./composerPaste";
 export async function submitInlineUserPromptEdit(ctx, event, message) {
     const { inlinePromptEditor, resendUserPrompt, setInlinePromptEditor } = ctx;
         event.preventDefault();
@@ -500,9 +501,9 @@ export async function addPastedText(ctx, value) {
 }
 
 export async function addPastedBrowserBridgeContext(ctx, context) {
-    const { MAX_ATTACHMENTS, browserBridgeContextAttachmentName, readAttachment, setAttachments, setStatus } = ctx;
+    const { MAX_ATTACHMENTS, readAttachment, setAttachments, setStatus } = ctx;
         try {
-            const file = new File([JSON.stringify(context, null, 2)], browserBridgeContextAttachmentName(context), { type: "application/json" });
+            const file = createBrowserBridgeContextFile(context);
             const attachment = await readAttachment(file);
             setAttachments((current) => {
                 if (current.length >= MAX_ATTACHMENTS) {
@@ -519,9 +520,9 @@ export async function addPastedBrowserBridgeContext(ctx, context) {
 }
 
 export async function addPastedTurnIssueContext(ctx, context) {
-    const { MAX_ATTACHMENTS, readAttachment, setAttachments, setStatus, turnIssueContextAttachmentName } = ctx;
+    const { MAX_ATTACHMENTS, readAttachment, setAttachments, setStatus } = ctx;
         try {
-            const file = new File([JSON.stringify(context, null, 2)], turnIssueContextAttachmentName(context), { type: "application/json" });
+            const file = createTurnIssueContextFile(context);
             const attachment = await readAttachment(file);
             setAttachments((current) => {
                 if (current.length >= MAX_ATTACHMENTS) {
@@ -724,49 +725,37 @@ export function updateGearProfile(ctx, index, update) {
 
 export function handleEditorPaste(ctx, event) {
     const { MAX_ATTACHMENTS, addFiles, addPastedBrowserBridgeContext, addPastedText, addPastedTurnIssueContext, attachments, parseBrowserBridgeContext, parseTurnIssueContext, setStatus, shouldCompactPastedText } = ctx;
-        const pastedText = event.clipboardData.getData("text/plain");
-        const clipboardFiles = Array.from(event.clipboardData.files);
-        const itemFiles = clipboardFiles.length === 0
-            ? Array.from(event.clipboardData.items)
-                .filter((item) => item.kind === "file")
-                .map((item) => item.getAsFile())
-                .filter((file) => file !== null)
-            : [];
-        const pastedImages = [...clipboardFiles, ...itemFiles].filter((file) => file.type.startsWith("image/"));
-        if (pastedImages.length > 0) {
-            event.preventDefault();
-            void addFiles(pastedImages);
+        const classified = classifyComposerPaste(event.clipboardData, {
+            imagesOnly: true,
+            parseBrowserBridgeContext,
+            parseTurnIssueContext,
+            shouldCompactPastedText
+        });
+        if (!classified) {
             return;
         }
-        const browserContext = parseBrowserBridgeContext(pastedText);
-        if (browserContext) {
+        if (classified.kind === "files") {
             event.preventDefault();
-            if (attachments.length >= MAX_ATTACHMENTS) {
-                setStatus(`Attach up to ${MAX_ATTACHMENTS} files`);
-                return;
-            }
-            void addPastedBrowserBridgeContext(browserContext);
+            void addFiles(classified.files);
             return;
         }
-        const turnIssueContext = parseTurnIssueContext(pastedText);
-        if (turnIssueContext) {
-            event.preventDefault();
-            if (attachments.length >= MAX_ATTACHMENTS) {
-                setStatus(`Attach up to ${MAX_ATTACHMENTS} files`);
-                return;
+        if (attachments.length >= MAX_ATTACHMENTS) {
+            if (classified.kind !== "pasted-text") {
+                event.preventDefault();
             }
-            void addPastedTurnIssueContext(turnIssueContext);
-            return;
-        }
-        const shouldCompact = shouldCompactPastedText(pastedText);
-        if (!shouldCompact || attachments.length >= MAX_ATTACHMENTS) {
-            if (shouldCompact && attachments.length >= MAX_ATTACHMENTS) {
-                setStatus(`Attach up to ${MAX_ATTACHMENTS} files`);
-            }
+            setStatus(`Attach up to ${MAX_ATTACHMENTS} files`);
             return;
         }
         event.preventDefault();
-        void addPastedText(pastedText);
+        if (classified.kind === "browser-bridge-context") {
+            void addPastedBrowserBridgeContext(classified.context);
+            return;
+        }
+        if (classified.kind === "turn-issue-context") {
+            void addPastedTurnIssueContext(classified.context);
+            return;
+        }
+        void addPastedText(classified.text);
     
 }
 

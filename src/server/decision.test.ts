@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createDecisionPolicy, validatedAnswers, type DecisionAudit } from "./decision/policy";
 import { jevResult } from "./decision/jev";
+import { googleBackend, googleResult, GOOGLE_DECISION_ENDPOINT, GOOGLE_DECISION_MODEL } from "./decision/google";
 import { openaiResult } from "./decision/openai";
 import { decodeDecisionResponse } from "./decision/http";
 import { fakeBackend } from "./decision/fake";
@@ -21,18 +22,98 @@ test("documented provider shapes normalize predicate, choice distributions and s
     { id: "s", kind: "score", instructions: "Rate", min: 10, max: 20, levels: ["Low", "Medium", "High"] }
   ] };
   const jev = jevResult(req, { answers: { p: { noul: 0.7 }, q: { choice: "yes", confidence: 0.8, probabilities: { yes: 0.9, no: 0.1 } }, s: { score: 1.5, confidence: 0.6 } }, usage: { input_tokens: 20, output_tokens: 5 } });
+  const google = googleResult(req, {
+    answers: {
+      p: { type: "noul", noul: 0.7, confidence: 0.7 },
+      q: { type: "choice", choice: "yes", confidence: 0.8, probabilities: { yes: 0.9, no: 0.1 } },
+      s: { type: "score", score: 1.5, confidence: 0.6, legend: { "0": "Low", "1": "Medium", "2": "High" } }
+    },
+    usage: { total_input_tokens: 324, total_output_tokens: 0, total_tokens: 324 }
+  });
   const openai = openaiResult(req, { answers: [
     { type: "score", name: "s", score: 1.5, confidence: 0.6 },
     { type: "predicate", name: "p", probability: 0.7 },
     { type: "choice", name: "q", choice: "yes", confidence: 0.8, probabilities: [{ value: "yes", probability: 0.9 }, { value: "no", probability: 0.1 }] }
   ] });
-  assert.ok(jev.ok && openai.ok);
+  assert.ok(jev.ok && google.ok && openai.ok);
   assert.deepEqual(validatedAnswers(req, jev.answers), validatedAnswers(req, openai.answers));
+  assert.deepEqual(validatedAnswers(req, google.answers), validatedAnswers(req, jev.answers));
   assert.deepEqual(jev.answers.s, { kind: "score", score: 17.5, confidence: 0.6 });
   assert.deepEqual(jev.usage, { inputTokens: 20, outputTokens: 5 });
+  assert.deepEqual(google.usage, { inputTokens: 324, outputTokens: 0 });
+  const googleNoOutputCount = googleResult(req, { answers: { p: { noul: 0.7 }, q: { choice: "yes", confidence: 0.8 }, s: { score: 1.5 } }, usage: { total_input_tokens: 150 } });
+  assert.ok(googleNoOutputCount.ok);
+  assert.deepEqual(googleNoOutputCount.usage, { inputTokens: 150, outputTokens: 0 });
+  const googleTypeMismatch = googleResult(request, { answers: { q: { type: "noul", noul: 0.5 } } });
+  assert.ok(googleTypeMismatch.ok);
+  assert.equal(validatedAnswers(request, googleTypeMismatch.answers), undefined);
   const refusal = openaiResult(request, { answers: [{ type: "refusal", name: "q" }] });
   assert.ok(refusal.ok);
   assert.equal(validatedAnswers(request, refusal.answers), undefined);
+});
+
+test("Google Decision backend posts Gemini Decisions payload with x-goog-api-key, sets calibrated, and falls through on error", async () => {
+  const captured: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    captured.push({ url: String(input), headers, body: JSON.parse(String(init?.body ?? "{}")) });
+    return new Response(JSON.stringify({
+      answers: {
+        p: { type: "noul", noul: 0.85, confidence: 0.85 },
+        q: { type: "choice", choice: "yes", confidence: 0.9, probabilities: { yes: 0.9, no: 0.1 } },
+        s: { type: "score", score: 1, confidence: 0.8 }
+      },
+      usage: { total_input_tokens: 120, total_output_tokens: 0, total_tokens: 120 }
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  let audit: DecisionAudit | undefined;
+  const decide = createDecisionPolicy({
+    backends: [googleBackend({ apiKey: "goog-secret", fetch: fakeFetch })],
+    policy: () => ({ order: ["google"], threshold: { google: 0.5 } }),
+    audit: async (_req, entry) => { audit = entry; }
+  });
+  const req: DecisionRequest = {
+    ...request,
+    questions: [
+      { id: "p", kind: "predicate", instructions: "Is it?" },
+      ...request.questions,
+      { id: "s", kind: "score", instructions: "Rate", min: 0, max: 10, levels: ["Low", "Mid", "High"] }
+    ]
+  };
+  const result = await decide(req);
+  assert.ok(result.ok);
+  assert.equal(result.backend, "google");
+  assert.equal(result.model, GOOGLE_DECISION_MODEL);
+  assert.equal(result.calibrated, true);
+  assert.deepEqual(result.usage, { inputTokens: 120, outputTokens: 0, cachedInputTokens: 0 });
+  assert.deepEqual(result.answers.s, { kind: "score", score: 5, confidence: 0.8 });
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].url, GOOGLE_DECISION_ENDPOINT);
+  assert.equal(captured[0].headers["x-goog-api-key"], "goog-secret");
+  assert.equal(captured[0].headers.Authorization, undefined);
+  assert.equal(captured[0].body.model, GOOGLE_DECISION_MODEL);
+  assert.equal(captured[0].body.input, "PRIVATE STATE");
+  assert.deepEqual(Object.keys(captured[0].body.questions as Record<string, unknown>), ["p", "q", "s"]);
+  assert.equal((captured[0].body.questions as Record<string, { type: string }>).p.type, "noul");
+  assert.deepEqual(audit?.usage, [{ attempt: 0, backend: "google", model: GOOGLE_DECISION_MODEL, inputTokens: 120, outputTokens: 0, cachedInputTokens: 0 }]);
+  assert.doesNotMatch(JSON.stringify(audit), /goog-secret|PRIVATE STATE/);
+
+  // HTTP error with usage still falls through to the next configured backend and retains billing.
+  let fallbackAudit: DecisionAudit | undefined;
+  const failingFetch: typeof fetch = async () => new Response(JSON.stringify({
+    error: { message: "quota exceeded" },
+    usage: { total_input_tokens: 45, total_output_tokens: 0 }
+  }), { status: 429, headers: { "Content-Type": "application/json" } });
+  const fallbackDecide = createDecisionPolicy({
+    backends: [googleBackend({ apiKey: "goog-secret", fetch: failingFetch }), fakeBackend(answer)],
+    policy: () => ({ order: ["google", "fake"], threshold: { google: 0.5, fake: 0.5 } }),
+    audit: async (_req, entry) => { fallbackAudit = entry; }
+  });
+  const fallbackResult = await fallbackDecide(request);
+  assert.ok(fallbackResult.ok);
+  assert.equal(fallbackResult.backend, "fake");
+  assert.deepEqual(fallbackAudit?.attempts, [{ backend: "google", reason: "http_error" }]);
+  assert.deepEqual(fallbackAudit?.usage, [{ attempt: 0, backend: "google", model: GOOGLE_DECISION_MODEL, inputTokens: 45, outputTokens: 0, cachedInputTokens: 0 }]);
 });
 function decideWith(answers: Record<string, DecisionAnswer>) {
   return createDecisionPolicy({ backends: [fakeBackend(answers)], policy: () => ({ ...fakePolicy, order: [...fakePolicy.order] }) });

@@ -48,6 +48,7 @@
   .responsive-layout .header-account-popover-wrap { flex: 1 1 220px; min-width: 0; }
   .responsive-layout .header-account-control { width: 100%; }
   .responsive-layout .header-account-control > span { flex: 1; width: auto; }
+  .responsive-layout .header-account-control > .header-account-quota-groups { max-width: none; }
   /* Keep the account list in the scrolling menu's flow so it cannot be clipped. */
   .responsive-layout .header-account-popover { position: static; width: 100%; margin-top: 5px; }
   .responsive-layout .account-popover-list { max-height: none; overflow: visible; }
@@ -149,60 +150,6 @@
 }
 
 @media (width < 768px) {
-  /* Keep the gear control compact on phones; tablets use the desktop gear layout. */
-  .responsive-layout .composer-layout,
-  .responsive-layout .chat[data-side-chat-open="true"] > .composer .composer-layout,
-  .responsive-layout .chat[data-side-chat-open="true"] .side-chat-composer .composer-layout {
-    --composer-gear-width: 32px;
-    --composer-gear-bottom-offset: 0px;
-  }
-
-  .responsive-layout .composer-gear-controls {
-    grid-template-columns: 32px;
-  }
-
-  .responsive-layout .composer-gear-settings {
-    grid-template-rows: 14px minmax(0, 1fr);
-    gap: 1px;
-  }
-
-  .responsive-layout .composer-gear-settings svg {
-    width: 12px;
-    height: 12px;
-    transform: translateY(1px);
-  }
-
-  .responsive-layout .composer-gear-mobile-summary {
-    display: grid;
-    grid-template-rows: repeat(2, minmax(0, 1fr));
-    width: 100%;
-    min-width: 0;
-    color: #e2e8f0;
-    font-size: 7px;
-    font-weight: 650;
-    line-height: 1;
-    text-align: center;
-  }
-
-  .responsive-layout .composer-gear-mobile-summary span {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .responsive-layout .composer-gear-mobile-summary span:first-child {
-    margin-top: -1px;
-  }
-
-  .responsive-layout .composer-shell {
-    border-bottom: 0;
-  }
-
-  .responsive-layout .composer-gear-radios {
-    display: none;
-  }
-
   .responsive-layout .composer-gear-menu {
     width: min(420px, calc(100vw - 24px));
     max-height: min(360px, calc(var(--app-height, 100dvh) - var(--chat-header-height) - 24px));

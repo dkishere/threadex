@@ -44,6 +44,104 @@ function agentDisplayName(agent: SubagentAgentSummary) {
   return (agent.name || agent.id).trim();
 }
 
+export type SubagentNestingState = {
+  depth: number;
+  currentAgentPath: string | null;
+  ancestorThreadIds: ReadonlySet<string>;
+};
+
+export const ROOT_SUBAGENT_NESTING: SubagentNestingState = {
+  depth: 0,
+  currentAgentPath: null,
+  ancestorThreadIds: new Set<string>(),
+};
+
+export function normalizeSubagentPath(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().replace(/\/+$/, "");
+  if (trimmed === "/root" || trimmed.startsWith("/root/")) {
+    return trimmed;
+  }
+  return null;
+}
+
+export function extractSubagentPath(item: {
+  label?: string;
+  agents?: Array<{ name?: string; id?: string }>;
+  activityUpdates?: Array<{ label?: string; agents?: Array<{ name?: string; id?: string }> }>;
+}): string | null {
+  const candidates: Array<string | undefined> = [
+    item.label,
+    ...(item.agents ?? []).map((agent) => agent.name),
+    ...(item.activityUpdates ?? []).flatMap((update) => [
+      update.label,
+      ...(update.agents ?? []).map((agent) => agent.name),
+    ]),
+  ];
+  for (const candidate of candidates) {
+    const normalized = normalizeSubagentPath(candidate);
+    if (normalized) return normalized;
+  }
+  return null;
+}
+
+export function isStrictDescendantSubagentPath(parentPath: string, targetPath: string): boolean {
+  const normalizedParent = normalizeSubagentPath(parentPath);
+  const normalizedTarget = normalizeSubagentPath(targetPath);
+  if (!normalizedParent || !normalizedTarget) return false;
+  return normalizedTarget.startsWith(`${normalizedParent}/`);
+}
+
+function isPureInteractionUpdate(update: {
+  tool?: string;
+  status?: string;
+  prompt?: string;
+  actorContext?: string;
+  agents?: Array<{ message?: string }>;
+}): boolean {
+  const tool = String(update.tool ?? "").trim().toLocaleLowerCase();
+  if (tool && tool !== "activity") return false;
+  if (normalizedStatus(update.status) !== "interacted") return false;
+  if (update.prompt?.trim() || update.actorContext?.trim()) return false;
+  if ((update.agents ?? []).some((agent) => Boolean(agent.message?.trim()))) return false;
+  return true;
+}
+
+/**
+ * Inside a nested sub-agent transcript, references to same-level siblings, ancestors,
+ * already-open threads, or pure peer `interacted` mentions must stay non-expandable so
+ * sibling transcripts cannot nest recursively ("套娃").
+ */
+export function isNonExpandableSubagentReference(input: {
+  nesting: SubagentNestingState;
+  targetAgentPath: string | null;
+  threadIds: string[];
+  activityUpdates: Array<{
+    tool?: string;
+    status?: string;
+    prompt?: string;
+    actorContext?: string;
+    agents?: Array<{ message?: string }>;
+  }>;
+}): boolean {
+  const { nesting, targetAgentPath, threadIds, activityUpdates } = input;
+  if (nesting.depth <= 0) return false;
+
+  if (threadIds.length > 0 && threadIds.every((threadId) => nesting.ancestorThreadIds.has(threadId))) {
+    return true;
+  }
+
+  if (nesting.currentAgentPath && targetAgentPath) {
+    return !isStrictDescendantSubagentPath(nesting.currentAgentPath, targetAgentPath);
+  }
+
+  if (activityUpdates.length > 0 && activityUpdates.every(isPureInteractionUpdate)) {
+    return true;
+  }
+
+  return false;
+}
+
 /** The collaboration activity feed also reports the parent agent as `/root`. */
 export function isExactRootSubagentActivity(item: SubagentActivityLike) {
   if (item.itemType !== "subagent") return false;

@@ -66,10 +66,12 @@ export type IsolatedLunaRunnerOptions = {
 };
 
 export type IsolatedLunaRunOptions = {
+  localImagePaths?: string[];
   onEvent?: (event: unknown) => void;
   model?: string;
   outputSchema?: Record<string, unknown>;
   reasoningEffort?: AgentCliReasoningEffort | "minimal";
+  fastMode?: boolean;
 };
 
 /**
@@ -169,9 +171,10 @@ export class IsolatedLunaRunner {
     try {
       await this.rpc("turn/start", {
         threadId,
-        input: [{ type: "text", text: input }],
+        input: [{ type: "text", text: input }, ...(options.localImagePaths ?? []).map(path => ({ type: "localImage", path }))],
         model,
         effort: options.reasoningEffort ?? this.options.reasoningEffort,
+        ...(options.fastMode === undefined ? {} : { serviceTierForTurn: options.fastMode ? "fast" : "default" }),
         summary: "none",
         // An empty list removes the execution environment; scratch jobs keep the default local one for shell.
         ...(this.options.scratchWrite || this.hasCliApprovals ? {} : { environments: [] }),

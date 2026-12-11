@@ -2,9 +2,15 @@ import type { DecisionRequest, DecisionResult, PurposePolicy } from "./server/de
 import type { ApprovalPolicy } from "./server/codexConfig";
 import type { ActorRoundtable } from "./actorRoundtables";
 import type { ActorBlocker, ActorBlockerNotice } from "./actorBlockers";
-import type { ActorModelTier } from "./modelCatalog";
+import type { ActorModelTier, ModelProvider, TaskWorkloadKind } from "./modelCatalog";
 
 export type ActorMemoryContent = { rolePrompt: string; roleSummary: string; longTerm: string; rolling: string };
+/** Memory is rewritten whole on every update, so its size is bounded by the helper model's output limit, not by storage. */
+export const ACTOR_MEMORY_LONG_TERM_TARGET_CHARS = 6000;
+export const ACTOR_MEMORY_ROLLING_TARGET_CHARS = 2000;
+export function actorMemoryOverBudget(memory: Pick<ActorMemoryContent, "longTerm" | "rolling">) {
+  return memory.longTerm.length > ACTOR_MEMORY_LONG_TERM_TARGET_CHARS || memory.rolling.length > ACTOR_MEMORY_ROLLING_TARGET_CHARS;
+}
 export type ActorMemory = ActorMemoryContent & { version: number; sourceEventIds: string[] };
 export type DomainActor = {
   /** Missing only in legacy snapshots; the domain registry always means worker. */
@@ -58,10 +64,16 @@ export function actorProjectGroups(actors: readonly Pick<DomainActor, "id" | "pa
     { key: UNASSIGNED_ACTOR_PROJECT, projectId: null, name: "Unassigned", registered: true, actorIds: members(null) }
   ];
 }
+
+export function showProjectGroupChat(group: ActorProjectGroup, actors: readonly Pick<DomainActor, "id" | "rootActorId">[]): boolean {
+  if (group.projectId === null) return true;
+  const rootActorIds = new Set(group.actorIds);
+  return actors.filter(actor => rootActorIds.has(actor.rootActorId) || rootActorIds.has(actor.id)).length > 1;
+}
 /** Group-chat partition of a round: a project ID, or null for the Unassigned (legacy workspace) chat.
  * Rounds saved before project chats keep their data; one bound to a registered project by its
  * explicit or message-resolved taskBinding reads as that project's chat, all others stay Unassigned.
- * Individual (single named actor) rounds belong to that actor's private chat, not a group chat. */
+ * Individual rounds belong to the named actor's private chat. */
 export function actorRoundChatKey(round: Pick<ActorRound, "chatProjectId" | "taskBinding">): string | null {
   if (round.chatProjectId !== undefined) return round.chatProjectId;
   return round.taskBinding?.source !== "workspace" && round.taskBinding?.projectId || null;
@@ -70,14 +82,24 @@ export function actorRoundChatKey(round: Pick<ActorRound, "chatProjectId" | "tas
 export function actorChatProjectId(key: string): string | null {
   return key === UNASSIGNED_ACTOR_PROJECT ? null : key;
 }
+/** A follow-up belongs to its project chat even when it names a single actor. */
+export function actorRoundIsIndividual(round: Pick<ActorRound, "namedActorIds" | "sessionTarget">) {
+  return (round.namedActorIds ?? []).length === 1 && !round.sessionTarget?.takeover;
+}
 /** Whether a round is a group round of the given chat (project ID, or null for Unassigned). */
-export function actorRoundInGroupChat(round: Pick<ActorRound, "namedActorIds" | "chatProjectId" | "taskBinding">, projectId: string | null) {
-  return (round.namedActorIds ?? []).length !== 1 && actorRoundChatKey(round) === projectId;
+export function actorRoundInGroupChat(round: Pick<ActorRound, "namedActorIds" | "chatProjectId" | "taskBinding" | "sessionTarget">, projectId: string | null) {
+  return !actorRoundIsIndividual(round) && actorRoundChatKey(round) === projectId;
 }
 /** Actor chat: the user talking to one actor directly. Its reply is an opinion or a task the actor opens, never a group-chat claim.
  * Session @mentions and cross-workspace handoffs also name one actor but keep their own contracts. */
 export function isActorDirectChatRound(round: Pick<ActorRound, "namedActorIds" | "sessionTarget" | "crossWorkspaceOrigin">) {
   return (round.namedActorIds ?? []).length === 1 && !round.sessionTarget && !round.crossWorkspaceOrigin;
+}
+export function isActorGroupChatRound(round: Pick<ActorRound, "namedActorIds" | "sessionTarget" | "crossWorkspaceOrigin">) {
+  return !round.sessionTarget && !round.crossWorkspaceOrigin && !isActorDirectChatRound(round);
+}
+export function actorRoundUsesCatalogModels(round: Pick<ActorRound, "namedActorIds" | "sessionTarget" | "crossWorkspaceOrigin">) {
+  return Boolean(round.crossWorkspaceOrigin) || isActorGroupChatRound(round);
 }
 /** Server-side partition of one group chat: only its group rounds; everything else is unchanged. */
 export function actorRoomForChat(room: ActorRoom, key: string): ActorRoom {
@@ -85,6 +107,7 @@ export function actorRoomForChat(room: ActorRoom, key: string): ActorRoom {
   return { ...room, rounds: room.rounds.filter(round => actorRoundInGroupChat(round, projectId)) };
 }
 export type ActorRunningSession = { actorId: string; sessionId: string; turnId: string; workItemId: string; status: string };
+export type ActorWorkloadKind = TaskWorkloadKind;
 export type ActorReply = { actorId: string; status: "opinion" | "claimed" | "error" | "timeout" | "stopped"; text: string; model?: string;
   intent?: "work" | "discussion"; inRole?: boolean;
   claimKind?: "full" | "partial"; claimScope?: string;
@@ -98,15 +121,21 @@ export type ActorReply = { actorId: string; status: "opinion" | "claimed" | "err
   proposedModel?: string;
   /** Execution effort the claiming actor asked for; it can only raise the policy floor, never lower it. */
   proposedEffort?: string;
+  /** The claimant's classification for a complete task dispatched without a workload Decision. */
+  proposedWorkloadKind?: ActorWorkloadKind;
   /** "actor" when the claiming actor explicitly chose the model; Decision selects only as a fallback. */
   modelSource?: "actor" | "decision";
   /** Why a model directive inherited from a selected earlier round was ignored instead of blocking the current request. */
   inheritedExecutionIgnored?: string;
+  /** Why Decision was needed in place of a claim's proposed model or the executor's default. */
+  modelSelectionReason?: string;
+  /** A standalone task switched from an Antigravity reply gear to an allowed execution provider. */
+  executionProviderFallback?: boolean;
   /** Why a permitted fallback model replaced a failed or invalid model Decision; never blocks dispatch. */
   modelFallback?: "decision_failed" | "invalid_choice";
   modelDecision?: DecisionResult; modelDecisionAudit?: DecisionRequest["audit"]; executorActorId?: string; error?: string };
 export type ActorCandidateSnapshot = { actorId: string; memoryVersion: number; actor: DomainActor };
-export type ActorResponseProfile = { model: string; effort: string };
+export type ActorResponseProfile = { model: string; effort: string; fastMode?: boolean };
 export type ActorAttachment = { id: string; name: string; type: string; size: number; dataUrl?: string; path?: string; sha256?: string };
 export type ActorTaskSelection = { newSessionProjectId?: string; newSessionCwd?: string };
 /** Server-resolved once; client input and actor memory cannot supply this binding. */
@@ -187,6 +216,10 @@ export type ActorAllocation = {
   integrationAssignmentId?: string;
 };
 export type ActorWorkItem = {
+  /** The group chat selected the model at allocation, independently of actor model tiers. */
+  groupChatModelSelection?: true;
+  /** The handoff selected the model from the provider catalog, independently of actor model tiers. */
+  handoffModelSelection?: true;
   /** Server-assigned ownership of the whole request across stakeholder domains. */
   ownerLed?: boolean;
   /** Workflow inference was deliberately skipped for a single full claim. */
@@ -204,6 +237,9 @@ export type ActorWorkItem = {
   sessionScope?: "turn";
   /** The task took over a pre-existing session via Pick owner: that session is never created, retitled or replaced. */
   sessionTakeover?: true;
+  /** A fork of an actor task session (turn fork or Context Fork): it inherits the source session's actor binding and is
+   * never dispatched, because the fork flow itself creates the session and starts any turn. */
+  forkedFrom?: { workItemId: string; sessionId: string };
   status: "claimed" | "assigned" | "started" | "completed" | "failed" | "needs_user";
   dispatchError: string | null; created: string; updated: string;
   dispatched: boolean; dispatchLease: { owner: string; until: number } | null;
@@ -220,7 +256,7 @@ export type ActorWorkItem = {
   /** Set on a split assignment executed as a native sub-agent of this host work item's session; it shares the host's session and turn identities. */
   hostWorkItemId?: string;
   /** Native sub-agent execution of a hosted assignment, projected from the host session's subagent items. */
-  nativeAgent?: { name: string; provider: "claude" | "codex"; agentId?: string; model?: string; startedAt?: string; endedAt?: string; result?: string;
+  nativeAgent?: { name: string; provider: ModelProvider; agentId?: string; model?: string; startedAt?: string; endedAt?: string; result?: string;
     /** The host turn that ended before this child reported; a late result of that turn still completes it. */
     unfinishedTurnId?: string;
     /** Durable host recovery turn for a restored child: the same request and prompt are resent until its queue receipt is confirmed. */

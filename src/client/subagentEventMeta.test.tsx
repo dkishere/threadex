@@ -3,7 +3,7 @@ import test from "node:test";
 import { useEffect, useRef, useState } from "react";
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import { renderToStaticMarkup } from "react-dom/server";
-import { awaitsActorBrief, SubagentEvent } from "./sessionHelpers02";
+import { awaitsActorBrief, SubagentEvent, SubagentNestingContext } from "./sessionHelpers02";
 import { CurrentDomainActorsProvider } from "./CurrentDomainActorsContext";
 
 const ctx = {
@@ -145,4 +145,98 @@ test("native agents without an actor brief retain their name and UserPlus even w
   assert.match(header, />Rin Tohsaka · Data Models and APIs<\/strong>/);
   assert.match(header, /data-native-agent-icon="true"/);
   assert.doesNotMatch(header, /subagent-event-avatar|<img/);
+});
+
+test("same-level sibling mention inside a nested sub-agent transcript renders non-expandable without chevron or details", () => {
+  const ctxWithChevron = {
+    ...ctx,
+    ChevronRight: () => _jsx("span", { "data-chevron": true }),
+    SubagentTranscript: () => _jsx("div", { "data-subagent-transcript": true }),
+    formatSubagentStatus: (status: string) => status === "interacted" ? "Interacted" : status,
+  };
+  const NestedPeer = () => _jsx(SubagentNestingContext.Provider, {
+    value: {
+      depth: 1,
+      currentAgentPath: "/root/client",
+      ancestorThreadIds: new Set(["thread-root", "thread-client"]),
+    },
+    children: _jsx(() => SubagentEvent(ctxWithChevron, {
+      item: {
+        id: "call_bulk",
+        itemType: "subagent",
+        tool: "activity",
+        status: "interacted",
+        label: "/root/bulk",
+        receiverThreadIds: ["thread-bulk"],
+        agents: [{ id: "thread-bulk", name: "/root/bulk", status: "interacted" }],
+      },
+      sessionId: "tx_1",
+    }), {}),
+  });
+  const html = renderToStaticMarkup(_jsx(NestedPeer, {}));
+  assert.match(html, /class="subagent-event subagent-event-static"/);
+  assert.match(html, /data-non-expandable="true"/);
+  assert.match(html, /<div class="subagent-event-header">/);
+  assert.match(html, /<strong title="\/root\/bulk">bulk<\/strong>/);
+  assert.match(html, /<span class="subagent-event-status">Interacted<\/span>/);
+  assert.doesNotMatch(html, /<details|<summary|data-chevron|subagent-event-body|data-subagent-transcript/);
+});
+
+test("true child sub-agent inside a nested transcript stays expandable while sibling mentions inside its transcript do not nest", () => {
+  const ctxRecursive: any = {
+    ...ctx,
+    ChevronRight: () => _jsx("span", { "data-chevron": true }),
+    formatSubagentStatus: (status: string) => status === "interacted" ? "Interacted" : status,
+    SubagentTranscript: ({ threadId }: { threadId: string }) => {
+      if (threadId === "thread-pending") {
+        return _jsxs("div", {
+          "data-transcript-for": threadId,
+          children: [
+            _jsx(() => SubagentEvent(ctxRecursive, {
+              item: {
+                id: "call_peer_client",
+                itemType: "subagent",
+                tool: "activity",
+                status: "interacted",
+                label: "/root/client",
+                receiverThreadIds: ["thread-client"],
+                agents: [{ id: "thread-client", name: "/root/client", status: "interacted" }],
+              },
+              sessionId: "tx_1",
+            }), {}),
+            _jsx(() => SubagentEvent(ctxRecursive, {
+              item: {
+                id: "call_child_worker",
+                itemType: "subagent",
+                tool: "activity",
+                status: "started",
+                label: "/root/pending/worker",
+                receiverThreadIds: ["thread-worker"],
+                agents: [{ id: "thread-worker", name: "/root/pending/worker", status: "started" }],
+              },
+              sessionId: "tx_1",
+            }), {}),
+          ],
+        });
+      }
+      return _jsx("div", { "data-transcript-for": threadId });
+    },
+  };
+  const RootPending = () => SubagentEvent(ctxRecursive, {
+    item: {
+      id: "call_pending",
+      itemType: "subagent",
+      tool: "activity",
+      status: "started",
+      label: "/root/pending",
+      receiverThreadIds: ["thread-pending"],
+      agents: [{ id: "thread-pending", name: "/root/pending", status: "started" }],
+    },
+    sessionId: "tx_1",
+  });
+  const html = renderToStaticMarkup(_jsx(RootPending, {}));
+  assert.match(html, /<div class="subagent-event subagent-event-static"[^>]*data-non-expandable="true"[^>]*><div class="subagent-event-header">[^]*<strong title="\/root\/client">client<\/strong>[^]*Interacted/);
+  assert.doesNotMatch(html, /data-transcript-for="thread-client"/, "sibling mention never mounts a nested transcript");
+  assert.match(html, /<summary class="subagent-event-header">[^]*data-chevron="true"[^]*<strong title="\/root\/pending\/worker">worker<\/strong>/);
+  assert.match(html, /data-transcript-for="thread-worker"/, "true grandchild sub-agent retains its expandable transcript");
 });

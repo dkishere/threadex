@@ -1,4 +1,11 @@
 .intent-approval-card h3 { margin: 0; font-size: 1rem; }
+.user-input-card .intent-approval-summary { display: flex; width: 100%; min-width: 0; padding: 0; background: transparent; color: #0f172a; text-align: left; }
+.user-input-card .intent-approval-summary:hover:not(:disabled) { background: transparent; }
+.intent-approval-summary > svg { flex: none; color: #64748b; }
+.intent-approval-summary > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.intent-approval-summary-status { margin-left: auto; padding: 3px 8px; border-radius: 6px; background: #f1f5f9; color: #64748b; white-space: nowrap; }
+.intent-approval-summary[aria-expanded="true"] > svg:last-child { transform: rotate(180deg); }
+.intent-approval-summary + h3 { margin-top: 16px; }
 .intent-approval-card dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 14px; margin: 0; }
 .intent-approval-card dt { font-weight: 600; }
 .intent-approval-card dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }

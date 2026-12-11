@@ -6,10 +6,10 @@ import { actorFromPreset, type RoundtablePreset } from "../roundtablePresets";
 import { ActorAvatar } from "./ActorAvatar";
 import "./ActorMultiSelect.css";
 
-export function ActorMultiSelect({ actors, presets, onChange, onManage, min = 0, max = 8, disabled = false,
+export function ActorMultiSelect({ actors, presets, onChange, onManage, min = 0, max = 8, disabled = false, disabledTitle,
   emptyLabel = "Default assistant" }: {
   actors: RoundtableActor[]; presets: RoundtablePreset[]; onChange: (actors: RoundtableActor[]) => void;
-  onManage: () => void; min?: number; max?: number; disabled?: boolean; emptyLabel?: string;
+  onManage: () => void; min?: number; max?: number; disabled?: boolean; disabledTitle?: string; emptyLabel?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -69,6 +69,7 @@ export function ActorMultiSelect({ actors, presets, onChange, onManage, min = 0,
     }
   }}>
     <button type="button" className="actor-picker-trigger" ref={trigger} disabled={disabled}
+      title={disabled ? disabledTitle ?? "Actor selection is unavailable during the current operation." : undefined}
       aria-label="Select actors" aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
       onClick={() => { setQuery(""); setOpen(!open); }}>
       <span className="actor-picker-avatars" aria-hidden="true">{actors.length
@@ -81,14 +82,19 @@ export function ActorMultiSelect({ actors, presets, onChange, onManage, min = 0,
       <div className="actor-picker-search"><Search size={16} aria-hidden="true" /><input ref={search} aria-label="Search actors"
         placeholder="Search actors…" value={query} onChange={event => setQuery(event.target.value)} /></div>
       <div className="actor-picker-options" role="group" aria-label="Available actors">
-        {visible.map(({ key, actor, preset, selected }) => <label key={key} className="actor-picker-option" data-selected={selected}>
-          <input type="checkbox" checked={selected} aria-label={actor.name}
-            disabled={selected ? actors.length <= min : actors.length >= max}
-            onChange={() => onChange(selected ? actors.filter(item => item.id !== actor.id) : [...actors, actorFromPreset(preset!)])} />
-          <ActorAvatar actor={actor} /><span className="actor-picker-description"><strong>{actor.name}</strong>
-            <small>{modelLabel(actor.model)} · {actor.effort}</small>
-            {actor.systemPrompt && <span title={actor.systemPrompt}>{actor.systemPrompt}</span>}</span>
-        </label>)}
+        {visible.map(({ key, actor, preset, selected }) => {
+          const disabledReason = selected
+            ? actors.length <= min ? `Keep at least ${min} actors selected.` : undefined
+            : actors.length >= max ? `You can select up to ${max} actors.` : undefined;
+          return <label key={key} className="actor-picker-option" data-selected={selected} title={disabledReason}>
+            <input type="checkbox" checked={selected} aria-label={actor.name}
+              disabled={Boolean(disabledReason)} title={disabledReason}
+              onChange={() => onChange(selected ? actors.filter(item => item.id !== actor.id) : [...actors, actorFromPreset(preset!)])} />
+            <ActorAvatar actor={actor} /><span className="actor-picker-description"><strong>{actor.name}</strong>
+              <small>{modelLabel(actor.model)} · {actor.effort}</small>
+              {actor.systemPrompt && <span title={disabledReason ?? actor.systemPrompt}>{actor.systemPrompt}</span>}</span>
+          </label>;
+        })}
         {!visible.length && <p className="actor-picker-empty">{presets.length || actors.length ? "No matching actors." : "No saved actors yet."}</p>}
       </div>
       <div className="actor-picker-footer"><small aria-live="polite">{actors.length}/{max} selected{min > 0 ? ` · At least ${min}` : " · None uses the default assistant"}</small>

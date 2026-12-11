@@ -1,4 +1,4 @@
-import type { ActorDialogConclusion, ActorRoom, ActorRound, DomainActor } from "../domainActors";
+import { actorRoundIsIndividual, type ActorDialogConclusion, type ActorRoom, type ActorRound, type DomainActor } from "../domainActors";
 import { actorDialogConclusions } from "../actorConclusions";
 import { actorTreeIds } from "./actorRoomPresentation";
 
@@ -31,7 +31,7 @@ export function actorTimeline(room: ActorRoom, actor: DomainActor): ActorTimelin
       .some(id => id && tree.has(id)) && !works.some(work => work.roundId === round.id || round.workItemIds?.includes(work.id)
         || round.continuation?.workItem?.id === work.id)) continue;
     const id = `round:${round.id}`;
-    entries.set(id, { id, created: round.created, kind: "conversation", source: round.namedActorIds.length === 1 ? "direct" : "group", round });
+    entries.set(id, { id, created: round.created, kind: "conversation", source: actorRoundIsIndividual(round) ? "direct" : "group", round });
   }
   for (const conclusion of actorDialogConclusions(room, actor.id)) {
     const id = `conclusion:${conclusion.id}`;

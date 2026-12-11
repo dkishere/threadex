@@ -12,6 +12,8 @@ import { resolveManagedModePrompt } from "../managedMode";
 import { WORKSPACE_MANAGER_ROUTING_INSTRUCTIONS } from "./workspaceManagerRouting";
 import { WORKSPACE_MANAGER_INSTRUCTIONS, workspaceManagerContext } from "./workspaceManager";
 import { MANAGER_REPLY_LANGUAGE_INSTRUCTIONS } from "./replyLanguage";
+import { AGY_PROGRESS_INSTRUCTIONS } from "./agyRunner";
+import { KIRO_PROGRESS_INSTRUCTIONS } from "./kiroRunner";
 import {
   CONTINUE_TODO_PLAN_USER_SUFFIX,
   FORCE_TODO_PLAN_DEVELOPER_INSTRUCTIONS,
@@ -72,6 +74,7 @@ test("native Codex delivers Threadex turn and steer instructions to the model", 
   });
   await waitFor(() => modelInputs.length > 0, 15_000);
   assert.match(modelInputs[0], /start-user-marker/);
+  assert.match(modelInputs[0], /one full JSON object with schemaVersion threadex-review\.v1 inside a single json fenced block/);
   assert.match(modelInputs[0], /start-application-marker/);
   appendFileSync(controlPath, JSON.stringify({
     id: "native-steer", source: "user", message: "steer-user-marker", developerInstructions: "steer-application-marker"
@@ -679,8 +682,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   assert.match(thread.developerInstructions, /Code-file edit tracking/i);
   assert.match(thread.developerInstructions, /explicit prior permission for the specific alternative method and file scope/i);
   assert.match(thread.developerInstructions, /never silently fall back/i);
-  assert.match(thread.developerInstructions, /use only native sub-agents \(the Claude Code Agent tool or Codex spawn_agent\) or Threadex sessions/);
-  assert.match(thread.developerInstructions, /Do not assign, continue or rework work through Claude Code SendMessage, teammates or agent teams, which Threadex cannot track, unless genuinely necessary; then say why/);
+  assert.match(thread.developerInstructions, /use only native sub-agents \(the Claude Code Agent tool, Codex spawn_agent, or Antigravity invoke_subagent \/ run_workflow\) or Threadex sessions/);
+  assert.match(thread.developerInstructions, /Do not assign, continue or rework work through Claude Code SendMessage, teammates, agent teams, or Antigravity swarm, which Threadex cannot track, unless genuinely necessary; then say why/);
   assert.match(thread.developerInstructions, /actor_steer only passes coordination context and never assigns work/);
   assert.match(thread.developerInstructions, /This grants no delegation permission/);
   assert.equal(thread.approvalPolicy, "on-request");
@@ -795,6 +798,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     assert.doesNotMatch(thread.developerInstructions, /For Todo CLI planning|Use list_processes/);
     assert.doesNotMatch(turn.additionalContext?.threadexTurn?.value ?? "", /recover_current_session|THREADEX_WORKTREE_REVIEW/);
     const instructions = turn.additionalContext.threadexTurn.value;
+    assert.match(instructions, /rank, triage or re-rate code review findings/);
+    assert.match(instructions, /‘our review skill’/);
+    assert.match(instructions, /Before sending the final answer, check it against the selected skill's output instructions/);
+    assert.match(instructions, /one full JSON object with schemaVersion threadex-review\.v1 inside a single json fenced block/);
+    assert.match(instructions, /Plain-text progress instructions apply to commentary only/);
+    assert.match(instructions, /Honor the user's explicit choice of skill, method or output format/);
+    assert.doesNotMatch(turn.input[0].text, /threadex-review\.v1/);
     if (managedMode) {
       assert.match(instructions, /Current Threadex Managed mode: ON/);
       assert.doesNotMatch(instructions, /Managed mode: OFF/);
@@ -1314,7 +1324,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (request.method === "thread/goal/clear") send({ id: request.id, result: {} });
   if (request.method === "turn/start") {
     turnCount += 1;
-    appendFileSync(process.env.TURN_STARTS_PATH, JSON.stringify(request.params.input[0].text) + "\\n");
+    appendFileSync(process.env.TURN_STARTS_PATH, JSON.stringify({
+      text: request.params.input[0].text,
+      turnContext: request.params.additionalContext?.threadexTurn?.value ?? ""
+    }) + "\\n");
     const turnId = "app-turn-" + turnCount;
     send({ id: request.id, result: { turn: { id: turnId } } });
     send({ method: "item/completed", params: { item: { id: "answer-" + turnCount, type: "agentMessage", text: "done" } } });
@@ -1348,13 +1361,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 
   assert.equal(exitCode, 0, stderr);
   assert.equal(childFetchCount, 3);
-  const turnInputs = readFileSync(turnStartsPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-  assert.equal(turnInputs.length, 2);
-  assert.equal(turnInputs[0], `開 child task\n\n${CONTEXT_FORK_USER_SUFFIX}`);
-  assert.match(turnInputs[1], /required Threadex child task is still missing/i);
-  assert.match(turnInputs[1], /session-inspector create_task exactly once/);
-  assert.match(turnInputs[1], /Do not call spawn_agent/);
-  assert.ok(turnInputs[1].includes(CONTEXT_FORK_USER_SUFFIX));
+  const turnStarts = readFileSync(turnStartsPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { text: string; turnContext: string });
+  assert.equal(turnStarts.length, 2);
+  assert.equal(turnStarts[0].text, `開 child task\n\n${CONTEXT_FORK_USER_SUFFIX}`);
+  assert.equal(turnStarts[0].turnContext.match(/\[CONTEXT FORK REQUEST\]/g)?.length, 1);
+  assert.match(turnStarts[1].text, /required Threadex child task is still missing/i);
+  assert.match(turnStarts[1].text, /session-inspector create_task exactly once/);
+  assert.match(turnStarts[1].text, /Do not call spawn_agent/);
+  assert.ok(turnStarts[1].text.includes(CONTEXT_FORK_USER_SUFFIX));
+  assert.equal(turnStarts[1].turnContext.match(/\[CONTEXT FORK REQUEST\]/g)?.length, 1, "retry phase should not duplicate the context-fork orchestration block");
   const entries = readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   assert.equal(entries.some((entry) => entry.event === "error"), false);
   assert.equal(entries.some((entry) => entry.event === "result"), true);
@@ -1542,6 +1557,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   assert.equal(steer.expectedTurnId, "app-turn-1");
   if (automation) {
     assert.match(steer.input[0].text, /not a user instruction or permission grant/);
+    assert.match(steer.input[0].text, /Continue replying in the host session's user language and regional variant, not this English wrapper/);
     assert.doesNotMatch(steer.input[0].text, /focus on the server path/);
   } else assert.deepEqual(steer.input, [{ type: "text", text: "focus on the server path", text_elements: [] }]);
   assert.equal(steer.additionalContext.threadexSteer.value, "Force plan steps for this steer.");
@@ -1665,7 +1681,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   assert.doesNotMatch(turn.additionalContext.threadexTurn.value, /x{100}/);
 });
 
-test("6.2 model IDs reach Codex thread start/resume and turn start unchanged", async () => {
+test("actor model IDs and effort reach Codex thread start/resume and turn start", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "prompt-runner-model-62-"));
   const fakeCodexPath = resolve(root, "fake-codex.mjs");
   const jobPath = resolve(root, "job.json");
@@ -1688,11 +1704,11 @@ createInterface({ input: process.stdin }).on("line", line => {
 `, "utf8");
   chmodSync(fakeCodexPath, 0o755);
   try {
-    for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+    for (const [model, effort] of [["gpt-6.2-sol", "ultra"], ["gpt-6.2-astra", "high"], ["gpt-6.2-astra", "xhigh"], ["gpt-6.1-terra", "max"]]) {
       for (const resume of [false, true]) {
         writeFileSync(capturedRequestsPath, "");
         writeFileSync(jobPath, JSON.stringify({ sessionId: "session-62", turnId: "turn-62", model,
-          ...(resume ? { threadId: "thread-62" } : {}), modelReasoningEffort: "ultra", message: "Check model forwarding",
+          ...(resume ? { threadId: "thread-62" } : {}), modelReasoningEffort: effort, message: "Check model forwarding",
           logPath: resolve(root, "runner.ndjson"), codexHome: resolve(root, "codex-home"), cwd: projectRoot }));
         const child = spawn(process.execPath, ["--import", "tsx", runnerPath, jobPath], {
           cwd: projectRoot, env: { ...process.env, CODEX_PATH: fakeCodexPath, CAPTURED_REQUESTS_PATH: capturedRequestsPath,
@@ -1707,7 +1723,7 @@ createInterface({ input: process.stdin }).on("line", line => {
         assert.equal(requests.find(request => request.method === (resume ? "thread/resume" : "thread/start")).params.model, model);
         const turn = requests.find(request => request.method === "turn/start").params;
         assert.equal(turn.model, model);
-        assert.equal(turn.effort, "ultra");
+        assert.equal(turn.effort, effort);
       }
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -2883,6 +2899,138 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     assert.equal(compactedItems.at(-1)?.data?.beforeTokens, 120000);
     assert.equal(compactedItems.at(-1)?.data?.afterTokens, 18000);
     assert.equal(entries.slice(completedIndex + 1).some((entry) => entry.event === "runner.compaction_heartbeat"), false);
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test("AGY runner injects stage-level AGY_PROGRESS_INSTRUCTIONS without altering Claude or Codex", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "threadex-agy-progress-prompt-"));
+  const jobPath = resolve(root, "job.json");
+  const logPath = resolve(root, "runner.ndjson");
+  const capturePath = resolve(root, "session-new.json");
+  const fakeAgyPath = resolve(root, "fake-agy.mjs");
+  try {
+    writeFileSync(fakeAgyPath, `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "initialize") send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1 } });
+  else if (req.method === "session/new") {
+    writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(req.params), "utf8");
+    send({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        sessionId: "agy-sess-progress",
+        models: { availableModels: [{ modelId: "gemini-4-neon-medium" }], currentModelId: "gemini-4-neon-medium" },
+        modes: { currentModeId: "default" }
+      }
+    });
+  } else if (req.method === "session/set_model" || req.method === "session/set_mode") {
+    send({ jsonrpc: "2.0", id: req.id, result: {} });
+  } else if (req.method === "session/prompt") {
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "agy-sess-progress", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
+    send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 12 } } });
+  }
+});
+`, "utf8");
+    chmodSync(fakeAgyPath, 0o755);
+    writeFileSync(jobPath, JSON.stringify({
+      sessionId: "session-agy-progress",
+      turnId: "turn-agy-progress",
+      model: "gemini-4-neon",
+      modelReasoningEffort: "medium",
+      message: "inspect code",
+      logPath,
+      cwd: projectRoot
+    }), "utf8");
+
+    const child = spawn(process.execPath, ["--import", "tsx", runnerPath, jobPath], {
+      cwd: projectRoot,
+      env: { ...process.env, THREADEX_AGY_PATH: fakeAgyPath, SESSION_COMMENTARY_HEADLINE_PROVIDER: "off" },
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    const exitCode = await new Promise<number | null>((resolveExit) => child.once("exit", resolveExit));
+    assert.equal(exitCode, 0, `${stderr}\n${existsSync(logPath) ? readFileSync(logPath, "utf8") : ""}`);
+
+    const sessionNewParams = JSON.parse(readFileSync(capturePath, "utf8")) as {
+      _meta?: { antigravity?: { systemPrompt?: { append?: string } } };
+    };
+    const appended = sessionNewParams._meta?.antigravity?.systemPrompt?.append ?? "";
+    assert.ok(appended.includes(AGY_PROGRESS_INSTRUCTIONS), "AGY turn should receive AGY_PROGRESS_INSTRUCTIONS");
+    assert.ok(!appended.includes("before each group of tool calls"), "AGY turn should not receive CLAUDE_PROGRESS_INSTRUCTIONS");
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
+test("Kiro runner prepends KIRO_PROGRESS_INSTRUCTIONS to the first prompt instead of AGY stage-level guidance", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "threadex-kiro-progress-prompt-"));
+  const jobPath = resolve(root, "job.json");
+  const logPath = resolve(root, "runner.ndjson");
+  const capturePath = resolve(root, "session-prompt.json");
+  const fakeKiroPath = resolve(root, "fake-kiro.mjs");
+  try {
+    writeFileSync(fakeKiroPath, `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "initialize") send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1 } });
+  else if (req.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        sessionId: "kiro-sess-progress",
+        models: { availableModels: [{ modelId: "claude-opus-5.5" }], currentModelId: "auto" },
+        modes: { currentModeId: "kiro_default" }
+      }
+    });
+  } else if (req.method === "session/prompt") {
+    writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(req.params), "utf8");
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "kiro-sess-progress", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
+    send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
+  } else if (req.id !== undefined) {
+    send({ jsonrpc: "2.0", id: req.id, result: {} });
+  }
+});
+`, "utf8");
+    chmodSync(fakeKiroPath, 0o755);
+    writeFileSync(jobPath, JSON.stringify({
+      sessionId: "session-kiro-progress",
+      turnId: "turn-kiro-progress",
+      model: "kiro-claude-opus-5.5",
+      message: "inspect code",
+      logPath,
+      cwd: projectRoot
+    }), "utf8");
+
+    const child = spawn(process.execPath, ["--import", "tsx", runnerPath, jobPath], {
+      cwd: projectRoot,
+      env: { ...process.env, THREADEX_KIRO_PATH: fakeKiroPath, SESSION_COMMENTARY_HEADLINE_PROVIDER: "off" },
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    const exitCode = await new Promise<number | null>((resolveExit) => child.once("exit", resolveExit));
+    assert.equal(exitCode, 0, `${stderr}\n${existsSync(logPath) ? readFileSync(logPath, "utf8") : ""}`);
+
+    const promptParams = JSON.parse(readFileSync(capturePath, "utf8")) as { prompt?: Array<{ type: string; text?: string }> };
+    const preamble = promptParams.prompt?.[0]?.text ?? "";
+    assert.match(preamble, /^Operating instructions for this session:\n/);
+    assert.ok(preamble.includes(KIRO_PROGRESS_INSTRUCTIONS), "Kiro turn should receive KIRO_PROGRESS_INSTRUCTIONS");
+    assert.ok(!preamble.includes(AGY_PROGRESS_INSTRUCTIONS), "Kiro turn should not receive AGY_PROGRESS_INSTRUCTIONS");
   } finally {
     rmSync(root, { force: true, recursive: true });
   }

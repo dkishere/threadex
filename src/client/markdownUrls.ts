@@ -91,11 +91,19 @@ export function workspaceFileReferenceFromUrl(url: string): WorkspaceFileReferen
   }
 }
 
-export function workspaceFilePreviewUrl(path: string, context: WorkspaceFilePreviewContext = {}) {
+function workspaceFileParams(path: string, context: WorkspaceFilePreviewContext) {
   const params = new URLSearchParams({ path });
   if (context.sessionId) params.set("sessionId", context.sessionId);
   if (context.workspaceId) params.set("workspaceId", context.workspaceId);
-  return `/api/workspaces/file-preview?${params}`;
+  return params;
+}
+
+export function workspaceFileUrl(path: string, context: WorkspaceFilePreviewContext = {}) {
+  return `${WORKSPACE_FILE_ENDPOINT}?${workspaceFileParams(path, context)}`;
+}
+
+export function workspaceFilePreviewUrl(path: string, context: WorkspaceFilePreviewContext = {}) {
+  return `/api/workspaces/file-preview?${workspaceFileParams(path, context)}`;
 }
 
 export function isMarkdownFilePath(path: string) {

@@ -1,6 +1,6 @@
-import { DEFAULT_MODEL, modelLabel as modelOptionLabel, supportsUltraEffort, normalizeModelEffort, normalizeModelId } from "../modelCatalog";
+import { DEFAULT_MODEL, modelLabel as modelOptionLabel, modelProvider, supportsUltraEffort, normalizeModelEffort, normalizeModelId } from "../modelCatalog";
 import { Bot, LockKeyhole, Loader2, Quote, RotateCcw, Send, X } from "lucide-react";
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import type { RoundtableActor } from "../roundtable";
 import { roundtableLibraryEndpoint, syncRoundtableDraftWithPresets, type RoundtableLibrary, type RoundtablePreset } from "../roundtablePresets";
 import { ActorMultiSelect } from "./ActorMultiSelect";
@@ -8,20 +8,25 @@ import { findMentionTrigger, mentionedActors, SIDE_CHAT_MAX_ACTORS, sideChatSpea
 import { ActorAvatar } from "./ActorAvatar";
 import { apiJson } from "./apiClient";
 import { InlineLinkComposer, type ComposerInlineLink, type InlineLinkComposerHandle } from "./InlineLinkComposer";
-import { MarkdownContent } from "./MarkdownContent";
 import { AUTO_MODEL_VALUE, EFFORT_OPTIONS, MODEL_OPTIONS, ULTRA_EFFORT_OPTIONS } from "./appConstants";
-import type { ChatMessage } from "./appTypes";
-import { formatResponseAnnotationsPrompt, parseResponseAnnotations, type ResponseAnnotation } from "./responseAnnotations";
-import { ResponseAnnotationList, annotationLabel } from "./ResponseAnnotationList";
+import type { ChatMessage, MessageAttachment } from "./appTypes";
+import { AttachmentList, ComposerAttachmentPicker, readSideChatAttachment } from "./attachments";
+import { handleComposerAttachmentPaste } from "./composerPaste";
+import { formatResponseAnnotationsPrompt, type ResponseAnnotation } from "./responseAnnotations";
+import { annotationLabel } from "./ResponseAnnotationList";
+import { UserPromptContent } from "./UserPromptContent";
+import { useComposerAttachments } from "./useComposerAttachments";
 import { RoundtableLibraryPopup } from "./Roundtable";
 import { askSession, controlSideChat, loadSideChatState, type SessionSideChat } from "./sessionApi";
 import { buildSideChatRounds, type OutgoingSideChatReply } from "./sideChatRounds";
 import { readSideChatGearOverride, readSideChatPreferences, saveSideChatGearOverride, type SideChatPreferences } from "./sideChatPreferences";
 import {
+  ComposerFastModeSwitch,
   ComposerFrame,
   ComposerGearSelector,
   ComposerSurface,
   ComposerToolbar,
+  useComposerFastModePreference,
   type ComposerGearProfile
 } from "./ComposerFrame";
 import { useScrollToBottomWhenOpened } from "./useScrollToBottomWhenOpened";
@@ -58,13 +63,11 @@ const NO_ANNOTATIONS: ResponseAnnotation[] = [];
 
 const rosterKey = (sessionId: string) => `threadex.sideChatActors:${sessionId}`;
 
-// Annotation questions carry an injected protocol wrapper and JSON; show them like the session timeline's agent block does (reference cards, then the request).
-function SideChatQuestion({ question }: { question: string }) {
-  const annotations = parseResponseAnnotations(question);
+// Reuse the shared prompt renderer so annotations, attachments, and inline Browser Bridge / issue context render consistently.
+function SideChatQuestion({ idPrefix, question, attachments }: { idPrefix: string; question: string; attachments?: MessageAttachment[] }) {
   return (
     <div className="side-chat-question">
-      {annotations && <ResponseAnnotationList annotations={annotations.annotations} />}
-      {(annotations ? annotations.request : question) && <MarkdownContent>{annotations ? annotations.request : question}</MarkdownContent>}
+      <UserPromptContent idPrefix={idPrefix} text={question} attachments={attachments} />
     </div>
   );
 }
@@ -92,6 +95,19 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
   const [messages, setMessages] = useState<SessionSideChat[]>([]);
   const [outgoing, setOutgoing] = useState<OutgoingSideChatReply[]>([]);
   const [input, setInput] = useState("");
+  const readSideChatFile = useCallback((file: File) => readSideChatAttachment(file, sessionId), [sessionId]);
+  const formatSideChatAttachmentError = useCallback(
+    (file: File, error: unknown) => `Could not attach ${file.name}. ${error instanceof Error ? error.message : "File upload failed."}`,
+    []
+  );
+  const composerAttachments = useComposerAttachments({
+    scopeKey: sessionId,
+    readFile: readSideChatFile,
+    formatError: formatSideChatAttachmentError,
+    errorSeparator: " ",
+    blockConcurrentReads: true
+  });
+  const { attachments, error: attachmentError, reading: isReadingAttachments, clearScope: clearAttachmentsForScope } = composerAttachments;
   const [isLoading, setIsLoading] = useState(true);
   const [legacyGearPreferences] = useState(() => readSideChatPreferences(workspaceId));
   const [gearOverride, setGearOverride] = useState(() => readSideChatGearOverride(sessionId));
@@ -113,6 +129,12 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
   const inheritedSideChatGear = !gearOverride && inheritedGear ? sideChatGear(inheritedGear) : null;
   const activeGear = inheritedSideChatGear ?? editablePreferences.gearProfiles[editablePreferences.activeGearIndex] ?? editablePreferences.gearProfiles[0];
   const actors = syncRoundtableDraftWithPresets(roster, presets);
+  const addressedActors = mentionedActors(input, actors);
+  const speakers = addressedActors.length ? addressedActors : actors;
+  const fastMode = useComposerFastModePreference(`side-chat:${encodeURIComponent(sessionId)}`);
+  const supportsFastMode = speakers.length
+    ? speakers.some(speaker => modelProvider(speaker.model) === "codex")
+    : modelProvider(activeGear.model) === "codex";
   const isSending = outgoing.some((reply) => reply.status === "pending");
   useEffect(() => { onRunningChange?.(isSending); }, [isSending, onRunningChange]);
   useEffect(() => () => onRunningChange?.(false), [onRunningChange]);
@@ -146,12 +168,16 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
     setOutgoing([]);
     setMessages([]);
     setInput("");
+    clearAttachmentsForScope(sessionId);
     setMention(null);
     setError(null);
     setIsLoading(true);
     setRoster(readRoster(sessionId));
-    return () => { sessionGeneration.current++; };
-  }, [sessionId, sessionReady]);
+    return () => {
+      sessionGeneration.current++;
+      clearAttachmentsForScope(sessionId);
+    };
+  }, [clearAttachmentsForScope, sessionId, sessionReady, workspaceId]);
 
   useEffect(() => {
     if (!active) return;
@@ -182,7 +208,7 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
         const pending: OutgoingSideChatReply[] = jobs.map(job => ({
           key: `${job.roundId}:${job.actor?.id ?? "default"}`, jobId: job.id,
           roundId: job.roundId, actor: job.actor, question: job.question, model: job.model, effort: job.effort,
-          replyToId: job.replyToId, status: job.status === "running" ? "pending" : "failed",
+          replyToId: job.replyToId, fastMode: job.fastMode, attachments: job.attachments, status: job.status === "running" ? "pending" : "failed",
           error: job.error ?? (job.status === "stopped" ? "Stopped by the user." : undefined)
         }));
         setOutgoing(current => {
@@ -200,7 +226,7 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
     });
     refresh();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [sessionId, sessionReady]);
+  }, [sessionId, sessionReady, workspaceId]);
 
   useEffect(() => {
     const element = scrollRef.current;
@@ -225,9 +251,11 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
         question: reply.question,
         model: reply.model,
         modelReasoningEffort: reply.effort,
+        fastMode: reply.fastMode,
         ...(reply.actor ? { actor: reply.actor, participants } : {}),
         roundId: reply.roundId,
-        ...(reply.replyToId ? { replyToId: reply.replyToId } : {})
+        ...(reply.replyToId ? { replyToId: reply.replyToId } : {}),
+        ...(reply.retryJobId ? { retryJobId: reply.retryJobId } : reply.attachments?.length ? { attachments: reply.attachments } : {})
       }).then(({ sideChat, jobId }) => {
         if (sessionGeneration.current !== generation) return;
         if (!sideChat) {
@@ -244,26 +272,37 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
     }
   }
 
+  async function addAttachments(files: FileList | readonly File[] | null) {
+    if (!files?.length || attachmentDisabledReason) return;
+    await composerAttachments.add(files);
+  }
+
+  function clearDraft() {
+    setInput("");
+    setMention(null);
+    composerAttachments.clear();
+    onClearAnnotations?.();
+  }
+
   function submit(event?: FormEvent) {
     event?.preventDefault();
     const text = input.trim();
     const question = annotations.length ? formatResponseAnnotationsPrompt(annotations, text) : text;
-    if (!question || isSending || isLoading || !sessionReady) return;
+    if (sendDisabledReason || composerAttachments.isReadingNow()) return;
     const roundId = crypto.randomUUID();
-    const addressed = mentionedActors(text, actors);
-    const speakers: (RoundtableActor | null)[] = actors.length ? (addressed.length ? addressed : actors) : [null];
-    dispatch(speakers.map((actor) => ({
+    const replyingSpeakers: (RoundtableActor | null)[] = speakers.length ? speakers : [null];
+    dispatch(replyingSpeakers.map((actor) => ({
       key: `${roundId}:${actor?.id ?? "default"}`,
       roundId,
       actor,
       question,
+      attachments,
       model: actor?.model ?? activeGear.model,
       effort: actor?.effort ?? activeGear.effort,
+      fastMode: modelProvider(actor?.model ?? activeGear.model) === "codex" ? fastMode.enabled : undefined,
       status: "pending"
     })));
-    setInput("");
-    setMention(null);
-    onClearAnnotations?.();
+    clearDraft();
     window.requestAnimationFrame(() => composerRef.current?.focus());
   }
 
@@ -278,6 +317,7 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
       question: `Please respond to ${sideChatSpeaker({ actor: entry.actor ?? null, model: entry.model })}'s message.`,
       model: actor.model,
       effort: actor.effort,
+      fastMode: modelProvider(actor.model) === "codex" ? fastMode.enabled : undefined,
       replyToId: entry.id,
       status: "pending"
     }]);
@@ -344,11 +384,24 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
     </>;
   }
 
+  const sendingReason = isSending ? "A side chat message is being sent." : undefined;
+  const sessionDisabledReason = sendingReason ?? (!sessionReady ? "Wait for the side chat session to open." : undefined);
+  const fastModeControl = {
+    enabled: supportsFastMode && fastMode.enabled,
+    onChange: fastMode.setEnabled,
+    disabledReason: sessionDisabledReason ?? (supportsFastMode ? undefined : "Fast Mode is available for Codex replies.")
+  };
+  const attachmentLoadingReason = isReadingAttachments ? "Wait for the attachments to finish loading." : undefined;
+  const attachmentDisabledReason = sessionDisabledReason ?? attachmentLoadingReason;
+  const sendDisabledReason = sessionDisabledReason ?? (isLoading ? "Wait for the side chat to finish loading." : undefined)
+    ?? attachmentLoadingReason ?? (!input.trim() && !annotations.length && !attachments.length ? "Enter a message, add a quote or attach a file." : undefined);
+  const clearDisabledReason = attachmentLoadingReason
+    ?? (!input && !annotations.length && !attachments.length && !attachmentError ? "There is no draft, quote or attachment to clear." : undefined);
   return (
     <aside className="side-chat-panel" aria-label="Read-only side chat">
       <div className="side-chat-roster" aria-label="Side chat actors">
         <ActorMultiSelect actors={actors} presets={presets} onChange={changeRoster} onManage={() => setLibraryOpen(true)}
-          max={SIDE_CHAT_MAX_ACTORS} disabled={isSending} emptyLabel={`Default · ${modelOptionLabel(activeGear.model)}`} />
+          max={SIDE_CHAT_MAX_ACTORS} disabled={isSending} disabledTitle={sendingReason} emptyLabel={`Default · ${modelOptionLabel(activeGear.model)}`} />
       </div>
       <div ref={scrollRef} className="side-chat-messages messages" aria-live="polite">
         {isLoading ? (
@@ -362,7 +415,7 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
           </div>
         ) : rounds.map((round) => (
           <section className="side-chat-exchange" key={round.id}>
-            {round.question !== null && <SideChatQuestion question={round.question} />}
+            {round.question !== null && <SideChatQuestion idPrefix={`side-chat:${round.id}`} question={round.question} attachments={round.attachments} />}
             {round.items.map((item) => {
               if (item.kind === "outgoing") {
                 const { reply } = item;
@@ -376,7 +429,10 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
                     ) : (
                       <div className="side-chat-error" role="alert">
                         <span>{reply.error}</span>
-                        <button type="button" disabled={isSending} onClick={() => dispatch([{ ...reply, requestId: reply.jobId ? undefined : reply.requestId, jobId: undefined }])}><RotateCcw aria-hidden="true" />Retry</button>
+                        <button type="button" disabled={isSending} title={sendingReason ?? "Retry reply"} onClick={() => dispatch([{
+                          ...reply, requestId: reply.jobId ? undefined : reply.requestId,
+                          retryJobId: reply.attachments?.length ? reply.jobId ?? reply.retryJobId : undefined, jobId: undefined
+                        }])}><RotateCcw aria-hidden="true" />Retry</button>
                         <button type="button" onClick={() => {
                           if (reply.jobId) void controlSideChat(sessionId, reply.jobId, "dismiss").catch(error => setError(String(error)));
                           setOutgoing((current) => current.filter((entry) => entry.key !== reply.key));
@@ -413,6 +469,7 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
                         aria-label={`Ask another actor to reply to ${speaker}`}
                         value=""
                         disabled={isSending || !sessionReady}
+                        title={sessionDisabledReason}
                         onChange={(event) => requestReply(entry, event.target.value)}
                       >
                         <option value="">Reply with…</option>
@@ -427,28 +484,9 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
         ))}
         {error && <div className="side-chat-error" role="alert">{error}</div>}
       </div>
-      <form className="side-chat-composer" data-gearless={actors.length > 0 ? "true" : undefined} onSubmit={(event) => submit(event)}>
+      <form className="side-chat-composer" onSubmit={(event) => submit(event)}>
         <ComposerFrame>
-          {actors.length === 0 && <ComposerGearSelector
-            idPrefix="side-chat-composer-gear"
-            label="Side chat model gears"
-            inherited={Boolean(inheritedSideChatGear)}
-            onEnableOverride={() => persistGearOverride(editablePreferences)}
-            gears={inheritedSideChatGear ? [inheritedSideChatGear] : editablePreferences.gearProfiles}
-            activeGearIndex={inheritedSideChatGear ? 0 : editablePreferences.activeGearIndex}
-            modelOptions={MODEL_OPTIONS}
-            effortOptions={EFFORT_OPTIONS}
-            ultraEffortOptions={ULTRA_EFFORT_OPTIONS}
-            supportsUltraEffort={supportsUltraEffort}
-            modelOptionLabel={modelOptionLabel}
-            effortOptionLabel={capitalize}
-            onActivateGear={(index) => persistGearOverride({ ...editablePreferences, activeGearIndex: index })}
-            onModelChange={(index, model) => updateGearProfile(index, { model })}
-            onEffortChange={(index, effort) => updateGearProfile(index, { effort })}
-            disabled={isSending || !sessionReady}
-            className="side-chat-gears"
-          />}
-          <ComposerSurface>
+          <ComposerSurface onDropFiles={addAttachments}>
             {mention && <div className="slash-suggestions composer-suggestions side-chat-mentions" role="listbox" aria-label="Mention an actor">
               {mentionOptions.map((actor, index) => <button
                 type="button"
@@ -474,6 +512,8 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
               </div>
               <button type="button" onClick={() => onRemoveAnnotation?.(index)} aria-label="Remove annotation"><X aria-hidden="true" /></button>
             </div>)}
+            {!!attachments.length && <AttachmentList attachments={attachments} onRemove={composerAttachments.remove} />}
+            {attachmentError && <div className="side-chat-error" role="alert">{attachmentError}</div>}
             <InlineLinkComposer
               ref={composerRef}
               value={input}
@@ -483,16 +523,42 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
               onPasteLink={() => null}
               onRemoveLink={() => undefined}
               onOpenLink={() => undefined}
-              onUnhandledPaste={() => undefined}
+              onUnhandledPaste={(event) => {
+                handleComposerAttachmentPaste(event, {
+                  existingNames: attachments.map((attachment) => attachment.name),
+                  disabled: Boolean(attachmentDisabledReason),
+                  onFiles: addAttachments
+                });
+              }}
               onKeyDown={handleKeyDown}
               onBlur={() => setMention(null)}
             />
-            <ComposerToolbar>
+            <ComposerToolbar modelControls={actors.length === 0 && <ComposerGearSelector
+              idPrefix="side-chat-composer-gear"
+              label="Side chat model gears"
+              inherited={Boolean(inheritedSideChatGear)}
+              onEnableOverride={() => persistGearOverride(editablePreferences)}
+              gears={inheritedSideChatGear ? [inheritedSideChatGear] : editablePreferences.gearProfiles}
+              activeGearIndex={inheritedSideChatGear ? 0 : editablePreferences.activeGearIndex}
+              modelOptions={MODEL_OPTIONS}
+              effortOptions={EFFORT_OPTIONS}
+              ultraEffortOptions={ULTRA_EFFORT_OPTIONS}
+              supportsUltraEffort={supportsUltraEffort}
+              modelOptionLabel={modelOptionLabel}
+              onActivateGear={(index) => persistGearOverride({ ...editablePreferences, activeGearIndex: index })}
+              onModelChange={(index, model) => updateGearProfile(index, { model })}
+              onEffortChange={(index, effort) => updateGearProfile(index, { effort })}
+              disabledReason={sessionDisabledReason}
+              fastMode={fastModeControl}
+              className="side-chat-gears"
+            />}>
+              {actors.length > 0 && <ComposerFastModeSwitch {...fastModeControl} className="composer-icon composer-fast-mode" />}
+              <ComposerAttachmentPicker disabledReason={attachmentDisabledReason} onFiles={(files) => void addAttachments(files)} />
               <span className="composer-fill" />
-              <button className="composer-icon" type="button" onClick={() => { setInput(""); setMention(null); onClearAnnotations?.(); }} disabled={!input && !annotations.length} title="Clear" aria-label="Clear">
+              <button className="composer-icon" type="button" onClick={clearDraft} disabled={Boolean(clearDisabledReason)} title={clearDisabledReason ?? "Clear"} aria-label="Clear">
                 <X aria-hidden="true" />
               </button>
-              <button className="send-button" type="submit" disabled={(!input.trim() && !annotations.length) || isLoading || isSending || !sessionReady} title="Send" aria-label="Send">
+              <button className="send-button" type="submit" disabled={Boolean(sendDisabledReason)} title={sendDisabledReason ?? "Send"} aria-label="Send">
                 {isSending ? <Loader2 className="spin" aria-hidden="true" /> : <Send aria-hidden="true" />}
               </button>
             </ComposerToolbar>
@@ -502,8 +568,4 @@ export function SideChatPanel({ active, codexSessionId, sessionId, sessionReady,
       {libraryOpen && <RoundtableLibraryPopup onClose={() => setLibraryOpen(false)} />}
     </aside>
   );
-}
-
-function capitalize(value: string) {
-  return value ? `${value.charAt(0).toUpperCase()}${value.slice(1)}` : value;
 }

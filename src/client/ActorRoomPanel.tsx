@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { Brain, ChevronDown, ChevronRight, ExternalLink, Globe, Loader2, MessageCircle, MessageSquarePlus, Paperclip, Plus, Quote, RefreshCw, RotateCcw, Send, Square, Users, X } from "lucide-react";
+import { Brain, ChevronDown, ChevronRight, ExternalLink, Globe, Loader2, MessageCircle, MessageSquarePlus, Plus, Quote, RefreshCw, RotateCcw, Send, Square, Users, X } from "lucide-react";
 import { ChatMessageActions } from "./ChatMessageActions";
 import { ResponseAnnotationList } from "./ResponseAnnotationList";
 import { ResponseQuotePopover } from "./ResponseQuotePopover";
@@ -13,7 +13,7 @@ import { visibleBlockers } from "./actorBlockerPresentation";
 import { actorDialogConclusions } from "../actorConclusions";
 import { actorTimeline, actorTimelineTime } from "./actorTimeline";
 import { findMentionTrigger } from "../sideChatRoom";
-import { ComposerFrame, ComposerGearSelector, ComposerSurface, ComposerToolbar } from "./ComposerFrame";
+import { ComposerFrame, ComposerGearSelector, ComposerSurface, ComposerToolbar, useComposerFastModePreference } from "./ComposerFrame";
 import { EFFORT_OPTIONS, ULTRA_EFFORT_OPTIONS } from "./appConstants";
 import { useWorkspaceChatGears } from "./useWorkspaceChatGears";
 import { useActorComposerSuggestions } from "./useActorComposerSuggestions";
@@ -22,14 +22,14 @@ import type { ComposerSuggestion } from "./appTypes";
 import { InlineLinkComposer, type ComposerInlineLink, type InlineLinkComposerHandle } from "./InlineLinkComposer";
 import { MarkdownContent } from "./MarkdownContent";
 import { actorInProjectChat, actorRoundChatKey, isActorDirectChatRound, splitActorPromptPageContext, UNASSIGNED_ACTOR_PROJECT, type ActorMemoryContent, type ActorResponseProfile, type ActorRound, type CreateDomainActor, type DomainActor } from "../domainActors";
-import { DEFAULT_MODEL, MODEL_OPTIONS, actorAllowedModels, modelEfforts, modelLabel, supportsUltraEffort } from "../modelCatalog";
+import { DEFAULT_MODEL, MODEL_OPTIONS, actorAllowedModels, modelEfforts, modelLabel, modelProvider, supportsUltraEffort } from "../modelCatalog";
 import { apiJson, ApiError } from "./apiClient";
 import { actorOwnerExplanation, actorRequestRecipients, actorRoutingFailure, actorRoundWorkItems, actorStoppableTurns, actorTaskParents, actorTaskPresentation, type ActorDialogMode } from "./actorRoomPresentation";
 import { isAuthRequired, useActorRoom, type ActorRoomState } from "./actorRoomState";
 import "./ActorRoomPanel.css";
-import { AttachmentList } from "./attachments";
+import { AttachmentList, ComposerAttachmentPicker } from "./attachments";
 import { useActorAttachments } from "./useActorAttachments";
-import { attachmentFilesFromPaste } from "./composerPaste";
+import { handleComposerAttachmentPaste } from "./composerPaste";
 import type { ActorAttachment, ActorTaskSelection, ActorWorkItem } from "../domainActors";
 import { ActorRoundtableCard, ActorRoundtableComposerPanel, ActorRoundtableReceiptCard, useActorRoundtableDraft, useActorRoundtables } from "./ActorRoundtables";
 import { groupChatEntries } from "./actorRoundtablePresentation";
@@ -105,8 +105,14 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
   const suggestions = useActorComposerSuggestions(workspaceId, chatProjectId);
   const activeGear = gearProfiles[activeGearIndex] ?? gearProfiles[0];
   const keys = dialogKeys(workspaceId, viewActor, "individual", chatKey);
+  const fastMode = useComposerFastModePreference(`group-chat:${encodeURIComponent(keys.id)}`);
+  const supportsFastMode = chatKey !== undefined && modelProvider(activeGear.model) === "codex";
+  const responseProfile: ActorResponseProfile = {
+    model: activeGear.model,
+    effort: activeGear.effort,
+    ...(supportsFastMode ? { fastMode: fastMode.enabled } : {})
+  };
   const files = useActorAttachments(keys.id);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const keysRef = useRef(keys);
   keysRef.current = keys;
   const [requestError, setRequestError] = useState("");
@@ -204,12 +210,29 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
   const blocked = roundtableMode ? roundtableBlocked : replyTargetUnavailable || !actor && recipients.tooMany;
   // A session badge turns the next send into a group follow-up: the group chat picks an owner for that session.
   const followUp = useGroupFollowUpDraft();
+  const fastModeDisabledReason = followUp ? "Fast Mode is unavailable for group follow-ups to an existing session."
+    : supportsFastMode ? undefined : "Fast Mode is available for Codex replies.";
   const [followUpSending, setFollowUpSending] = useState(false);
   const followUpInFlight = useRef(false);
-  const followUpRetry = useRef<{ sessionId: string; message: string; requestId: string } | null>(null);
-  const followUpGuard = followUp ? groupFollowUpGuard({ draft: followUp, chatProjectId, hasPromptText: !!prompt.trim(), attachmentCount: files.attachments.length,
-    roundtableMode, addressesActor: !!actor || recipients.ids.length > 0 }) : null;
+  const followUpRetry = useRef<{ sessionId: string; message: string; recipientFingerprint: string; requestId: string } | null>(null);
+  const followUpGuard = followUp ? groupFollowUpGuard({ draft: followUp, workspaceId, chatProjectId, hasPromptText: !!prompt.trim(), attachmentCount: files.attachments.length,
+    roundtableMode, isPrivateChat: !!actor, recipientLimitExceeded: recipients.tooMany }) : null;
   const followUpBlockedReason = followUpGuard && !followUpGuard.ok ? followUpGuard.reason : null;
+  const routingBlockedReason = blocked ? roundtableMode
+    ? files.attachments.length ? "Round tables in a new session cannot take attachments yet. Remove them or turn off Round table." : "Choose at least 2 actors for the round table."
+    : replyTargetUnavailable ? "This actor is no longer available. Cancel the reply to choose another recipient." : "Address up to 8 actors per message."
+    : undefined;
+  const followUpSendingReason = followUpSending ? "The group follow-up is being sent." : undefined;
+  const readingFilesReason = files.reading ? "Wait for the attachments to finish loading." : undefined;
+  const sendDisabledReason = followUp
+    ? followUpSendingReason ?? readingFilesReason ?? (!followUpGuard?.ok ? followUpBlockedReason ?? "Enter a group follow-up message." : undefined)
+      ?? (!room ? "Wait for the actor chat to finish loading." : replyTargetUnavailable ? "This actor is no longer available. Cancel the reply to choose another recipient." : undefined)
+    : readingFilesReason ?? routingBlockedReason ?? (roundtableMode
+      ? !prompt.trim() && !quotes.length && !replyContext ? "Enter a topic or add a quote." : undefined
+      : !room ? "Wait for the actor chat to finish loading."
+        : !chatActors.length ? "Add a worker to this chat first."
+        : !prompt.trim() && !quotes.length && !files.attachments.length ? "Enter a message, add an attachment, or add a quote." : undefined);
+  const clearDisabled = !prompt && !quotes.length && !replyContext && !files.attachments.length && !files.reading;
   const dialogReceipts = (actor ? [dialogKeys(workspaceId, actor, "individual"), dialogKeys(workspaceId, actor, "group")] : [keys])
     .flatMap(target => (receipts.current.get(target.pending) ?? readPending(target.pending)).map(item => ({ item, target })))
     .filter(({ item }) => !room?.rounds.some(round => round.requestId === item.requestId));
@@ -289,14 +312,17 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
     </div>;
   };
   const replyRetriesInFlight = useRef(new Set<string>());
-  async function retryReply(roundId: string, actorId: string) {
+  async function retryReply(round: ActorRound, actorId: string) {
+    const roundId = round.id;
     const key = JSON.stringify([roundId, actorId]);
     if (replyRetriesInFlight.current.has(key)) return;
     replyRetriesInFlight.current.add(key);
     setReplyRetryStates(current => ({ ...current, [key]: { retrying: true } }));
     let error: string | undefined;
     try {
-      await apiJson(`${base}/rounds/${encodeURIComponent(roundId)}/replies/${encodeURIComponent(actorId)}/retry`, { method: "POST", body: { responseProfile: { model: activeGear.model, effort: activeGear.effort } } });
+      await apiJson(`${base}/rounds/${encodeURIComponent(roundId)}/replies/${encodeURIComponent(actorId)}/retry`, {
+        method: "POST", body: round.sessionTarget?.takeover ? {} : { responseProfile }
+      });
       await refresh();
     } catch (cause) { error = `Retry failed: ${cause instanceof Error ? cause.message : String(cause)}`; await refresh().catch(() => {}); }
     finally {
@@ -469,7 +495,7 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
     const sent = keys;
     const reply = replyContextRef.current;
     const context = [...quotesRef.current, ...(reply ? [replyAnnotation(reply, workspaceId)] : [])];
-    const request: PendingRequest = { requestId: crypto.randomUUID(), approvalPolicy, userPrompt: context.length ? formatResponseAnnotationsPrompt(context, promptRef.current) : promptRef.current, ...(files.attachments.length ? { attachments: files.attachments } : {}), namedActorIds: actor ? [actor.id] : actorRequestRecipients(promptRef.current, chatActors, reply?.actorId).ids, responseProfile: { model: activeGear.model, effort: activeGear.effort },
+    const request: PendingRequest = { requestId: crypto.randomUUID(), approvalPolicy, userPrompt: context.length ? formatResponseAnnotationsPrompt(context, promptRef.current) : promptRef.current, ...(files.attachments.length ? { attachments: files.attachments } : {}), namedActorIds: actor ? [actor.id] : actorRequestRecipients(promptRef.current, chatActors, reply?.actorId).ids, responseProfile,
       ...(chatKey !== undefined ? { chatProjectId } : {}) };
     updatePending(sent, items => [...items, request]);
     setPrompt(""); setQuotes([]); setReplyContext(null); files.clear(); setMention(null); suggestions.dismiss(); setRequestError("");
@@ -478,20 +504,25 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
   }
   async function sendGroupFollowUp() {
     const draft = getGroupFollowUpDraft();
-    if (!draft || followUpInFlight.current || files.reading) return;
-    const guard = groupFollowUpGuard({ draft, chatProjectId, hasPromptText: !!promptRef.current.trim(), attachmentCount: files.attachments.length,
-      roundtableMode, addressesActor: !!actor || actorRequestRecipients(promptRef.current, chatActors, replyContextRef.current?.actorId).ids.length > 0 });
-    if (!guard.ok || chatProjectId === null) return;
+    if (!draft || !room || followUpInFlight.current || files.reading) return;
     const reply = replyContextRef.current;
+    if (reply && !actors.some(candidate => candidate.id === reply.actorId)) return;
+    const recipients = actorRequestRecipients(promptRef.current, chatActors, reply?.actorId);
+    const guard = groupFollowUpGuard({ draft, workspaceId, chatProjectId, hasPromptText: !!promptRef.current.trim(), attachmentCount: files.attachments.length,
+      roundtableMode, isPrivateChat: !!actor, recipientLimitExceeded: recipients.tooMany });
+    if (!guard.ok || chatProjectId === null) return;
     const context = [...quotesRef.current, ...(reply ? [replyAnnotation(reply, workspaceId)] : [])];
     const message = context.length ? formatResponseAnnotationsPrompt(context, promptRef.current) : promptRef.current;
     // A retry after an uncertain network failure reuses the request ID so the server does not queue a second round.
     const previous = followUpRetry.current;
-    const requestId = previous && previous.sessionId === draft.sessionId && previous.message === message ? previous.requestId : newPickOwnerRequestId();
-    followUpRetry.current = { sessionId: draft.sessionId, message, requestId };
+    const recipientFingerprint = JSON.stringify(recipients.ids);
+    const requestId = previous && previous.sessionId === draft.sessionId && previous.message === message
+      && previous.recipientFingerprint === recipientFingerprint ? previous.requestId : newPickOwnerRequestId();
+    followUpRetry.current = { sessionId: draft.sessionId, message, recipientFingerprint, requestId };
     followUpInFlight.current = true; setFollowUpSending(true); setRequestError("");
     try {
-      await submitSessionPickOwner(draft.sessionId, { requestId, message, chatProjectId });
+      await submitSessionPickOwner(draft.sessionId, { requestId, message, workspaceId, chatProjectId,
+        ...(recipients.ids.length ? { namedActorIds: recipients.ids } : {}) });
       followUpRetry.current = null;
       if (!mounted.current) return;
       setPrompt(""); setQuotes([]); setReplyContext(null); setMention(null); suggestions.dismiss();
@@ -515,7 +546,7 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
     followReplies.current = true;
     // The session runs in this group chat's project, like a task started from it.
     // The host response follows this chat's gear box, as the session composer's round table does.
-    const view = await roundtables.start({ message, actors: cast, hostProfile: { model: activeGear.model, effort: activeGear.effort }, ...(reply?.roundId ? { sourceRoundId: reply.roundId } : {}), ...(chatKey !== undefined ? { chatProjectId } : {}) });
+    const view = await roundtables.start({ message, actors: cast, hostProfile: responseProfile, ...(reply?.roundId ? { sourceRoundId: reply.roundId } : {}), ...(chatKey !== undefined ? { chatProjectId } : {}) });
     if (view?.sessionId.trim() && mounted.current) onOpenSession(view.sessionId);
   }
   async function submitReceipt(sent: DialogKeys, receipt: Receipt) {
@@ -542,12 +573,17 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
     if (retryingRound) return;
     setRetryingRound(round.id); setRequestError("");
     try {
-      await apiJson(`${base}/requests`, { method: "POST", body: { ...round.taskSelection, requestId: round.requestId, userPrompt: round.userPrompt, attachments: round.attachments, namedActorIds: round.namedActorIds, responseProfile: round.responseProfile, approvalPolicy: round.approvalPolicy, chatProjectId: actorRoundChatKey(round) } });
+      if (round.sessionTarget?.takeover) {
+        await apiJson(`${base}/rounds/${encodeURIComponent(round.id)}/retry-session-launch`, { method: "POST" });
+      } else {
+        await apiJson(`${base}/requests`, { method: "POST", body: { ...round.taskSelection, requestId: round.requestId, userPrompt: round.userPrompt, attachments: round.attachments, namedActorIds: round.namedActorIds, responseProfile: round.responseProfile, approvalPolicy: round.approvalPolicy, chatProjectId: actorRoundChatKey(round) } });
+      }
       if (mounted.current) await refresh();
     } catch (cause) { if (mounted.current) { setAuthRequired(cause instanceof ApiError && (cause.code === "AUTH_REQUIRED" || cause.status === 401)); setRequestError(cause instanceof Error ? cause.message : String(cause)); } }
     finally { if (mounted.current) setRetryingRound(null); }
   }
   async function retryFailedRound(round: ActorRound) {
+    if (round.sessionTarget?.takeover) return;
     // A new round reruns inference. Its stable identity makes double clicks/reloads safe.
     const requestId = `retry:${round.id}`;
     if (room?.workItems.some(work => work.roundId === round.id) || room?.rounds.some(round => round.requestId === requestId)) return;
@@ -723,10 +759,11 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
           {groupedClaim && <span className="actor-room-claim-badge" data-claim-kind={reply.claimKind === "partial" ? "partial" : "full"} role="note" tabIndex={0}
             title={claimLabel} aria-label={claimLabel}>{reply.claimKind === "partial" ? "Partial claim" : "Claim"}</span>}</header>
         <div className="side-chat-answer"><MarkdownContent>{reply.text || reply.error || (groupedClaim && reply.claimScope) || (reply.status === "timeout" ? "No reply before the deadline." : "No reply text.")}</MarkdownContent></div>
+        {reply.executionProviderFallback && reply.model && <p className="actor-room-notice" role="status">Execution model: {modelLabel(reply.model)}. {reply.modelSelectionReason}</p>}
         <ChatMessageActions text={reply.text || reply.error || ""} replyLabel={`Reply to ${actorName(id)}`}
           onReply={(!actor || actor.id === id) && actors.some(candidate => candidate.id === id) ? () => replyToMessage(id, round.id, reply.text || reply.error || "No reply text.", ownedWork) : undefined} />
         {!actor && (reply.status === "error" || reply.status === "timeout") && (round.status === "no_claims" || round.status === "routing_failed") && !works.length && !round.continuation?.workItem && <>
-          <button type="button" className="secondary actor-room-reply-retry" aria-label={`Retry ${actorName(id)} reply`} title={`Retry ${actorName(id)} reply`} disabled={replyRetry?.retrying} onClick={() => void retryReply(round.id, id)}>
+          <button type="button" className="secondary actor-room-reply-retry" aria-label={`Retry ${actorName(id)} reply`} title={`Retry ${actorName(id)} reply`} disabled={replyRetry?.retrying} onClick={() => void retryReply(round, id)}>
             {replyRetry?.retrying ? <Loader2 className="spin" aria-hidden="true" /> : <RotateCcw aria-hidden="true" />}{replyRetry?.retrying ? "Retrying…" : "Retry"}
           </button>
           {replyRetry?.error && <p role="alert" className="actor-room-error">{replyRetry.error}</p>}
@@ -741,7 +778,8 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
       {round.status === "awaiting_pickup" && <p className="actor-room-notice" role="status">{works.filter(work => work.pickedUpAt).length}/{round.workItemIds?.length ?? works.length} tasks picked up. {round.error}</p>}
       {round.status === "routing_failed" && <>
         <p role="alert" className="actor-room-error">Could not route this request. {actorRoutingFailure(round, actors)}</p>
-        {!works.length && !room.rounds.some(candidate => candidate.requestId === `retry:${round.id}`) && <button type="button" className="secondary" aria-label="Retry request" title="Retry request"
+        {round.sessionTarget?.takeover && !works.length && <p className="actor-room-notice">To try again, attach the session using Group follow-up and send your message from this chat.</p>}
+        {!round.sessionTarget?.takeover && !works.length && !room.rounds.some(candidate => candidate.requestId === `retry:${round.id}`) && <button type="button" className="secondary" aria-label="Retry request" title="Retry request"
           disabled={sendingIds.includes(`retry:${round.id}`)} onClick={() => void retryFailedRound(round)}>
           {grouped && <RotateCcw aria-hidden="true" />}{sendingIds.includes(`retry:${round.id}`) ? "Retrying…" : grouped ? "Retry" : "Retry request"}
         </button>}
@@ -810,7 +848,7 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
         {error && <p role="alert" className="actor-room-error">{error}</p>}
         {!room && !error && <p className="side-chat-state" role="status"><Loader2 className="spin" aria-hidden="true" />Loading actors…</p>}
         {!actor && room && <div className="actor-room-chat-heading" data-chat-key={chatKey}>
-          <Users aria-hidden="true" /><h2>{chatTitle}</h2><span>{chatActors.filter(candidate => !candidate.parentActorId).length} workers</span>
+          <Users aria-hidden="true" /><h2>{chatTitle}</h2><span>{chatActors.length} {chatActors.length === 1 ? "worker" : "workers"}</span>
         </div>}
         {!actor && room && !actors.length && <div className="side-chat-empty"><Users aria-hidden="true" /><strong>Your workspace actors</strong><span>No actors in this workspace yet.</span></div>}
         {!actor && actors.length > 0 && !chatActors.length && <div className="side-chat-empty"><Users aria-hidden="true" /><strong>{chatTitle}</strong>
@@ -848,11 +886,6 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
       {actor && stopHint && <p role="status" className="side-chat-state">{stopHint}</p>}
       {authRequired && <p className="actor-room-error"><a href="/">Sign in to Threadex</a> to continue. Your pending request can be retried after signing in.</p>}
       <ComposerFrame>
-        <ComposerGearSelector idPrefix="actor-room-gear" label="Actor response model gears" gears={gearProfiles} activeGearIndex={activeGearIndex}
-          modelOptions={MODEL_OPTIONS} effortOptions={EFFORT_OPTIONS} ultraEffortOptions={ULTRA_EFFORT_OPTIONS} supportsUltraEffort={supportsUltraEffort}
-          modelOptionLabel={modelLabel} effortOptionLabel={value => value} onActivateGear={setActiveGearIndex}
-          onModelChange={(index, model) => updateGear(index, { model })} onEffortChange={(index, effort) => updateGear(index, { effort })}
-          />
         <ComposerSurface onDropFiles={files.add}>
         {replyContext && <div className="composer-response-quote actor-reply-context" aria-label={`Reply to ${replyContext.actorName}`}>
           <span className="composer-response-quote-icon" aria-hidden="true"><Quote /></span>
@@ -866,11 +899,10 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
           <div><strong>Quoted response</strong><span>{quote.text}</span></div>
           <button type="button" title="Remove quote" aria-label="Remove quote" onClick={() => setQuotes(quotesRef.current.filter((_, item) => item !== index))}><X aria-hidden="true" /></button>
         </div>)}
-        <input ref={fileInputRef} type="file" multiple hidden aria-label="Attach files to actor message" onChange={event => { if (event.currentTarget.files) void files.add(event.currentTarget.files); event.currentTarget.value = ""; }} />
         {followUp && <div className="composer-group-follow-up" role="group" aria-label="Group follow-up session" data-sending={followUpSending ? "true" : undefined}>
           <span className="composer-group-follow-up-icon" aria-hidden="true"><MessageSquarePlus /></span>
           <div><strong>Group follow-up</strong><span title={`${followUp.title} · ${followUp.projectName}`}>{followUp.title}</span></div>
-          <button type="button" title="Remove group follow-up session" aria-label={`Remove group follow-up session ${followUp.title}`} disabled={followUpSending}
+          <button type="button" title={followUpSendingReason ?? "Remove group follow-up session"} aria-label={`Remove group follow-up session ${followUp.title}`} disabled={followUpSending}
             onClick={() => clearGroupFollowUpDraft(followUp.sessionId)}><X aria-hidden="true" /></button>
         </div>}
         {!!files.attachments.length && <AttachmentList attachments={files.attachments} onRemove={files.remove} />}
@@ -889,17 +921,36 @@ export function ActorRoomPanel({ workspaceId, approvalPolicy, onOpenSession, onO
           ariaLabel="Message actors" ariaControls={mention ? "actor-room-mentions" : undefined}
           ariaActiveDescendant={mention && mentionOptions.length ? `actor-mention-${mentionOptions[mentionIndex].id}` : undefined}
           placeholder={actor ? `Message ${actor.name} privately…` : roundtableMode ? "Topic for the round table…" : "Message actors… @ to choose a name"} onChange={changePrompt} onKeyDown={handleKeyDown}
-          onBlur={() => { setMention(null); suggestions.dismiss(); }} onPasteLink={() => null} onRemoveLink={() => {}} onOpenLink={() => {}} onUnhandledPaste={event => { const pasted = attachmentFilesFromPaste(event.clipboardData, files.attachments.map(file => file.name)); if (pasted) { event.preventDefault(); void files.add(pasted); } }} />
-        <ComposerToolbar><button type="button" className="composer-icon" aria-label="Attach files" title="Attach files" onClick={() => fileInputRef.current?.click()}><Paperclip aria-hidden="true" /></button>{!actor && <button type="button" className="composer-icon composer-roundtable" aria-label="Round table mode"
+          onBlur={() => { setMention(null); suggestions.dismiss(); }} onPasteLink={() => null} onRemoveLink={() => {}} onOpenLink={() => {}} onUnhandledPaste={event => { handleComposerAttachmentPaste(event, { existingNames: files.attachments.map(file => file.name), onFiles: files.add }); }} />
+        <ComposerToolbar modelControls={<ComposerGearSelector idPrefix="actor-room-gear" label="Actor response model gears"
+          gears={gearProfiles} activeGearIndex={activeGearIndex}
+          modelOptions={MODEL_OPTIONS} effortOptions={EFFORT_OPTIONS} ultraEffortOptions={ULTRA_EFFORT_OPTIONS} supportsUltraEffort={supportsUltraEffort}
+          modelOptionLabel={modelLabel} onActivateGear={setActiveGearIndex}
+          fastMode={chatKey !== undefined ? {
+            enabled: !fastModeDisabledReason && fastMode.enabled, onChange: fastMode.setEnabled, disabledReason: fastModeDisabledReason
+          } : undefined}
+          onModelChange={(index, model) => updateGear(index, { model })} onEffortChange={(index, effort) => updateGear(index, { effort })}
+        />}>
+          <ComposerAttachmentPicker inputLabel="Attach files to actor message" onFiles={files.add} />
+          {!actor && <button type="button" className="composer-icon composer-roundtable" aria-label="Round table mode"
           aria-pressed={roundtableDraft.enabled} data-active={roundtableDraft.enabled ? "true" : undefined}
           title={roundtableDraft.enabled ? "Round table is on for the next prompt only; it opens in a new session" : "Discuss the next prompt at a round table in a new session (one time)"}
           onClick={() => { void roundtableDraft.toggle(); composerRef.current?.focus(); }}>
           <Users aria-hidden="true" />{roundtableDraft.enabled && <span><span className="roundtable-toggle-label">Next prompt only</span><span className="roundtable-toggle-count" aria-hidden="true">1×</span></span>}
-        </button>}<span className="composer-fill" /><button type="button" className="composer-icon" aria-label="Clear" title="Clear" disabled={!prompt && !quotes.length && !replyContext && !files.attachments.length && !files.reading} onClick={() => { setPrompt(""); setQuotes([]); setReplyContext(null); files.clear(); setMention(null); suggestions.dismiss(); }}><X aria-hidden="true" /></button>{actor && stoppable.length > 0 && <button type="button" className="send-button stop-button actor-room-stop" aria-label="Stop" title={disableEscapeStop ? "Stop" : "Stop (Esc twice)"} disabled={stopping} onMouseDown={event => event.preventDefault()} onClick={() => void stopWork()}>{stopping ? <Loader2 className="spin" aria-hidden="true" /> : <Square aria-hidden="true" />}<span>{stopping ? "Stopping…" : "Stop"}</span></button>}<button type="submit" className="send-button" aria-label={followUp ? "Send group follow-up" : "Send"} onMouseDown={event => event.preventDefault()} disabled={followUp ? followUpSending || files.reading || !followUpGuard?.ok : roundtableMode ? (!prompt.trim() && !quotes.length && !replyContext) || files.reading || blocked
-            : !room || !chatActors.length || (!prompt.trim() && !quotes.length && !files.attachments.length) || files.reading || blocked}><Send aria-hidden="true" /></button></ComposerToolbar>
+        </button>}
+          <span className="composer-fill" />
+          <button type="button" className="composer-icon" aria-label="Clear" title={clearDisabled ? "There is no draft to clear." : "Clear"} disabled={clearDisabled}
+            onClick={() => { setPrompt(""); setQuotes([]); setReplyContext(null); files.clear(); setMention(null); suggestions.dismiss(); }}><X aria-hidden="true" /></button>
+          {actor && stoppable.length > 0 && <button type="button" className="send-button stop-button actor-room-stop" aria-label="Stop"
+            title={stopping ? "A stop request is already in progress." : disableEscapeStop ? "Stop" : "Stop (Esc twice)"} disabled={stopping}
+            onMouseDown={event => event.preventDefault()} onClick={() => void stopWork()}>{stopping ? <Loader2 className="spin" aria-hidden="true" /> : <Square aria-hidden="true" />}<span>{stopping ? "Stopping…" : "Stop"}</span></button>}
+          <button type="submit" className="send-button" aria-label={followUp ? "Send group follow-up" : "Send"}
+            title={sendDisabledReason ?? (followUp ? "Send group follow-up" : "Send")} onMouseDown={event => event.preventDefault()}
+            disabled={Boolean(sendDisabledReason)}><Send aria-hidden="true" /></button>
+        </ComposerToolbar>
       </ComposerSurface></ComposerFrame>
       {followUpBlockedReason && <div className="actor-room-mention-preview" aria-live="polite">{followUpBlockedReason}</div>}
-      {!followUp && blocked && <div className="actor-room-mention-preview" aria-live="polite">{roundtableMode ? files.attachments.length ? "Round tables in a new session cannot take attachments yet. Remove them or turn off Round table." : "Choose at least 2 actors for the round table." : replyTargetUnavailable ? "This actor is no longer available. Cancel the reply to choose another recipient." : "Address up to 8 actors per message."}</div>}
+      {!followUp && routingBlockedReason && <div className="actor-room-mention-preview" aria-live="polite">{routingBlockedReason}</div>}
     </form>
     {selectionQuote && <ResponseQuotePopover quote={selectionQuote} onChange={setSelectionQuote} onAsk={() => quoteSelection(selectionQuote)} />}
     {editor && <div className="modal-backdrop actor-room-editor"><form ref={editorRef} role="dialog" aria-modal="true" aria-label={editor.actor ? `Edit ${editor.actor.name} memory` : "Create domain actor"} onKeyDown={event => {

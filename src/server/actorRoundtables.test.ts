@@ -6,6 +6,7 @@ import { ActorRoundtableService, actorRoundtableTitle } from "./actorRoundtables
 import { SessionStore, type SessionRecord } from "./sessionStore";
 import { DomainActorStore } from "./domainActorStore";
 import { randomUUID } from "node:crypto";
+import reviewExample from "../../skills/threadex-code-review/example.json" with { type: "json" };
 
 const actors = [
   { id: "a", name: "Critic", model: "gpt-5.5", effort: "medium", systemPrompt: "" },
@@ -100,6 +101,21 @@ test("the group chat gear box sets the round table session's host model", async 
   assert.equal(room.roundtables?.length, 3);
 });
 
+test("Group Chat freezes the Codex host tier in the round table request", async () => {
+  const { service, started } = fixture();
+  const input = { requestId: "fast_host", message: "Topic", actors,
+    hostProfile: { model: "gpt-6-luna", effort: "medium", fastMode: true } };
+  await service.start("ws", input);
+  await service.start("ws", input);
+  assert.equal(started.length, 1);
+  assert.equal(started[0].hostFastMode, true);
+  await assert.rejects(service.start("ws", { ...input, hostProfile: { ...input.hostProfile, fastMode: false } }), /already belongs/);
+  await service.start("ws", { ...input, requestId: "default_host", hostProfile: { ...input.hostProfile, fastMode: false } });
+  assert.equal(started[1].hostFastMode, false);
+  await service.start("ws", { ...input, requestId: "claude_host", hostProfile: { ...input.hostProfile, model: "claude-opus-5-5" } });
+  assert.equal("hostFastMode" in started[2], false);
+});
+
 test("a retry completes a link whose round was never started", async () => {
   const { started, service } = fixture();
   let fail = true;
@@ -130,6 +146,40 @@ test("view state and conclusion follow the session's latest round", async () => 
   const missing = (await service.list("ws"))[0];
   assert.equal(missing.state, "missing");
   assert.equal(missing.sessionId, view.sessionId, "the link is kept when its session has gone");
+});
+
+test("a group chat link shows the conclusion of a round whose host reply was stored unparsed", async () => {
+  const { rounds, service } = fixture();
+  const view = await service.start("ws", { requestId: "req_unparsed", message: "Topic", actors });
+  const round = rounds.get(view.turnId)!;
+  round.status = "done";
+  round.answers = round.answers.map(answer => ({ ...answer, status: "done" }));
+  const reply = { taskType: "research", template: "summary", overview: "Schedule first.", sections: [{ title: "Open questions", kind: "questions",
+    items: [{ title: "Per actor or per project?", text: "", actors: ["Critic"] }] }] };
+  round.summary = "```json\n" + JSON.stringify(reply) + "\n```";
+  round.synthesis = null;
+  const done = (await service.forSession("ws", view.sessionId))!;
+  assert.match(done.conclusion ?? "", /^Schedule first\./);
+  assert.ok(!done.conclusion?.includes("```"));
+  // A reply that cannot be read keeps showing as it was saved.
+  round.summary = "```json\n{\"taskType\":\"research\"";
+  assert.match((await service.forSession("ws", view.sessionId))!.conclusion ?? "", /taskType/);
+});
+
+test("a group chat review card previews the verdict and finding titles", async () => {
+  const { rounds, service } = fixture();
+  const link = await service.start("ws", { requestId: "req_review", message: "Code review", actors });
+  const round = rounds.get(link.turnId)!;
+  round.status = "done";
+  round.answers.forEach(answer => { answer.status = "done"; });
+  round.summary = JSON.stringify({ template: "review", taskType: "code_review", report: reviewExample,
+    issues: [{ topic: "F1", positions: [{ view: "Draft lost", actors: actors.map(actor => actor.name) }] }] });
+  const preview = async () => (await service.forSession("ws", link.sessionId))!.conclusion;
+  const expected = "Code review · changes requested · 1 finding\n" + reviewExample.findings[0].title;
+  assert.equal(await preview(), expected);
+  round.answers[1].status = "skipped";
+  round.summary = ["```json", JSON.stringify(reviewExample), "```"].join("\n");
+  assert.equal(await preview(), expected);
 });
 
 test("persisted store keeps the link, the actor title and the round in the new session", async () => {

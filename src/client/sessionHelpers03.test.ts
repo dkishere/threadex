@@ -308,14 +308,19 @@ test("legacy context-fork duplicates inherit developer instructions from their m
   );
 });
 
-test("Threadex-injected steers are hidden from snapshots while user steers stay", () => {
+test("Threadex-injected steers are hidden from snapshots while user and side-chat steers stay", () => {
   const steers = snapshotSteerMessages([
     { id: "user-1", content: "Please keep the old API.", source: "user" },
     { id: "legacy-1", content: "A steer from before sources were recorded." },
+    { id: "side-chat-1", content: "Redirect from side chat.", source: "automation", origin: "side-chat" },
     { id: "decision-1", content: "Threadex user intent decision abc (valid only for turn t, until it ends):\n{}", source: "intent-approval" },
     { id: "decision-legacy", content: "Threadex user intent decision def (valid only for turn t, until it ends):\n{}" },
     { id: "auto-1", content: "Automation update", source: "automation" }
   ], "turn-1");
 
-  assert.deepEqual(steers.map((steer: { id: string }) => steer.id), ["user-1", "legacy-1"]);
+  assert.deepEqual(steers.map((steer: { id: string; origin?: string }) => ({ id: steer.id, origin: steer.origin })), [
+    { id: "user-1", origin: undefined },
+    { id: "legacy-1", origin: undefined },
+    { id: "side-chat-1", origin: "side-chat" }
+  ]);
 });

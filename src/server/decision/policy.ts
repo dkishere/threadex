@@ -1,6 +1,6 @@
 import { STATE_DATA_INSTRUCTION, type BackendId, type Decision, type DecisionAnswer, type DecisionAttempt, type DecisionBackend, type DecisionRequest, type DecisionResult, type DecisionUsage, type PurposePolicy } from "./types";
 
-export const DEFAULT_POLICY: PurposePolicy = { order: ["jev"], threshold: { jev: 0.5, openai: 0.5, llm: 0.7 } };
+export const DEFAULT_POLICY: PurposePolicy = { order: ["jev"], threshold: { jev: 0.5, google: 0.5, openai: 0.5, llm: 0.7 } };
 export const MAX_DECISION_QUESTIONS = 400;
 export function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -106,7 +106,7 @@ export function createDecisionPolicy(input: {
         const usageModel = result.ok ? result.backend === id ? result.model : undefined : result.usageModel;
         if (safeUsage) usage.push({ ...safeUsage, attempt, backend: id,
           model: typeof usageModel === "string" && /^[a-zA-Z0-9._:-]{1,100}$/.test(usageModel)
-            ? usageModel : ({ jev: "jev-latest", openai: "gpt-6-luna", llm: "gpt-6-luna", fake: "fake" })[id] });
+            ? usageModel : ({ jev: "jev-latest", google: "gemini-decision-1", openai: "gpt-6-luna", llm: "gpt-6-luna", fake: "fake" })[id] });
         if (!result.ok) {
           const reasons = ["not_configured", "http_error", "timeout", "invalid_response", "unsupported"];
           const reason = result.attempts[0]?.reason;
@@ -117,7 +117,7 @@ export function createDecisionPolicy(input: {
         if (!answers || result.backend !== id || !/^[a-zA-Z0-9._:-]{1,100}$/.test(result.model)) {
           attempts.push({ backend: id, reason: "invalid_response" }); continue;
         }
-        return finish({ ok: true, backend: id, model: result.model, calibrated: id === "jev" || id === "openai", answers, latencyMs: Date.now() - started, ...(safeUsage ? { usage: safeUsage } : {}) });
+        return finish({ ok: true, backend: id, model: result.model, calibrated: id === "jev" || id === "google" || id === "openai", answers, latencyMs: Date.now() - started, ...(safeUsage ? { usage: safeUsage } : {}) });
       } catch {
         attempts.push({ backend: id, reason: "http_error" });
       } finally { listening = false; clearTimeout(timer); req.signal?.removeEventListener("abort", abort); }

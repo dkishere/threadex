@@ -24,16 +24,16 @@ the same file appear in the panel and roster. This is not a file merge service.
 
 ## Agent delegation
 
-Main's agent can create workers itself, so a Claude or Codex session can use the
-other provider as its sub-agent without the user switching sessions. Any ordinary
-task session's runner exposes `concurrent_spawn`, `concurrent_wait` and
-`concurrent_stop` on the session-inspector CLI, alongside `concurrent_status`
-and `concurrent_send`. Side chats, Grill, planners, domain actors and Manager
-sessions do not get them. The commands are pre-approved like other
-session-inspector reads, so they do not create approval cards; each worker keeps
-its own sandbox and approval policy. The standing runner instructions allow
-spawning only when the user asks for delegation, parallel work or another model
-or provider.
+Main's agent can create workers itself, so a Codex, Claude, or Antigravity (AGY)
+session can use any other runtime/provider as its sub-agent without the user
+switching sessions. Ordinary task sessions and domain actor task sessions expose
+`concurrent_spawn`, `concurrent_wait` and `concurrent_stop` on the
+session-inspector CLI, alongside `concurrent_status` and `concurrent_send`. Side
+chats, Grill, planners, and Manager sessions do not get them. The commands are
+pre-approved like other session-inspector reads, so they do not create approval
+cards; each worker keeps its own sandbox and approval policy. The standing runner
+instructions allow spawning only when the user asks for delegation, parallel work
+or another model or runtime/provider.
 
 - `concurrent_spawn` posts `fork` with `origin: "agent"` and `spawnTurnId`, and
   creates the group if the session has none. The context boundary is main's

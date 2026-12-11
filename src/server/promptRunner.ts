@@ -1,13 +1,19 @@
-import { DEFAULT_MODEL, AUTO_MODEL_ORDER, isClaudeModel } from "../modelCatalog";
+import { buildAttachmentPrompt, isImageAttachment } from "./attachmentPrompt";
+import { DEFAULT_MODEL, AUTO_MODEL_ORDER, automaticTaskEffort, isAgyModel, isClaudeModel, isKiroModel } from "../modelCatalog";
 import { isClaudeThreadId } from "./claudeEvents";
+import { isAgyThreadId } from "./agyEvents";
+import { isKiroThreadId } from "./kiroEvents";
+import { KIRO_PROGRESS_INSTRUCTIONS, runKiroTurn } from "./kiroRunner";
 import { approvedInspectorCommand, inspectorInstructions } from "./sessionInspectorCommand";
 import { SubagentPromptReminder } from "./subagentPromptRecord";
-import { withProviderHandoff, type ProviderThreadScope } from "./sessionProviderThreads";
+import { providerDisplayName, threadProvider, withProviderHandoff, type ProviderThreadScope } from "./sessionProviderThreads";
 import { prepareClaudeHome } from "./claudeHome";
 import { claudePermissions, providerSwitchNote, runClaudeTurn, type ClaudeInputPart } from "./claudeRunner";
+import { AGY_PROGRESS_INSTRUCTIONS, agyPermissions, runAgyTurn, type AgyInputPart } from "./agyRunner";
+import { runFreeHandTurn } from "./freehandRunner";
 import { codexImageMcpConfig } from "./codexImageMcp";
 import {
-  claudeGlobalMcpServersConfig, codexGlobalMcpServersConfig, resolveGlobalAgentToolInjection, syncGlobalSkillLinks,
+  agyGlobalMcpServersConfig, claudeGlobalMcpServersConfig, codexGlobalMcpServersConfig, resolveGlobalAgentToolInjection, syncGlobalSkillLinks,
   writePrivateClaudeMcpConfig, type GlobalAgentToolInjection, type GlobalAgentToolProvider
 } from "./globalAgentTools";
 import type { CollaborationFork } from "../collaboration";
@@ -91,10 +97,18 @@ import {
 } from "./sessionRecovery";
 
 type RunnerJob = {
+  chatgptHarness?: "freehand";
+  freehandSessionId?: string;
   claudeAccountId?: string | null;
   claudeAccountLabel?: string | null;
   claudeConfigDir?: string | null;
   claudeAuthSourceDir?: string | null;
+  agyAccountId?: string | null;
+  agyAccountLabel?: string | null;
+  agyConfigDir?: string | null;
+  kiroAccountId?: string | null;
+  kiroAccountLabel?: string | null;
+  kiroConfigDir?: string | null;
   /** A signed-in user approved Claude sandbox escapes for this session. */
   sandboxEscapesApproved?: boolean;
   collaboration?: { groupId: string; fork: CollaborationFork | null; priorContext: string };
@@ -197,11 +211,17 @@ const THREADEX_DEVELOPER_INSTRUCTIONS = [
   "You are being called through the Threadex client. Use the built-in Threadex-config skill for Threadex-managed configuration. Write user-facing commentary and progress updates as plain natural-language prose only. Never wrap commentary in JSON or emit extracts, shortMsg, issues, solutions, type, short, or detail fields; Threadex handles status-card presentation separately.",
   "Threadex session ownership: a parent and its forks share history only through the fork point; later work belongs to its branch. A parent remains an active working session after creating a fork. Execute subsequent user requests in the receiving parent session; do not automatically forward them to an existing fork, create another task, or ask the user to continue there. Only an explicit user request to delegate or a current Context Fork/New task action authorizes that handoff. If another branch's post-fork work is needed, inspect its context and continue the work here; that dependency alone does not authorize delegation. Historical handoff instructions apply only to their original turn. Context Fork/New task is explicit delegation for the current turn only: follow the server-provided child-task contract.",
   "Blocked by another task: when another running Threadex task blocks your work (for example it holds a file, process, branch or result you need), do not abandon the work or end with a blocked report. Identify the running task with session-inspector search_sessions status=running or get_session, subscribe to its end with session-inspector wait_for_task_end and a self-contained resume instruction, then end your turn unless independent work remains. You are woken when it completes, fails or is stopped; re-check for remaining blockers before continuing.",
-  "Concurrent delegation: when the user asks you to delegate part of the work, run it in parallel, or have another model or provider (for example Claude or Codex) do it, and session-inspector concurrent_spawn is available, spawn workers with complete briefs and disjoint file ownership, collect their results with concurrent_wait, and integrate and verify them yourself. Do not spawn workers without such a request. Use wait_for_task_end only for other tasks, never for your own workers.",
-  "Delegation channels: whenever you delegate or split work, use only native sub-agents (the Claude Code Agent tool or Codex spawn_agent) or Threadex sessions created through Threadex session tools under their existing assignment checks and approvals. Do not assign, continue or rework work through Claude Code SendMessage, teammates or agent teams, which Threadex cannot track, unless genuinely necessary; then say why. actor_steer only passes coordination context and never assigns work. This grants no delegation permission.",
+  "Concurrent delegation: when the user asks you to delegate part of the work, run it in parallel, or have another model or runtime/provider (for example Codex, Claude, or Antigravity/Gemini) do it, and session-inspector concurrent_spawn is available, run session-inspector help concurrent_spawn to see the exact supported model IDs across Codex, Claude, and AGY, spawn workers with complete briefs and disjoint file ownership, collect their results with concurrent_wait, and integrate and verify them yourself. Do not spawn workers without such a request. Use wait_for_task_end only for other tasks, never for your own workers.",
+  "Delegation channels: whenever you delegate or split work, use only native sub-agents (the Claude Code Agent tool, Codex spawn_agent, or Antigravity invoke_subagent / run_workflow) or Threadex sessions created through Threadex session tools under their existing assignment checks and approvals. Do not assign, continue or rework work through Claude Code SendMessage, teammates, agent teams, or Antigravity swarm, which Threadex cannot track, unless genuinely necessary; then say why. actor_steer only passes coordination context and never assigns work. This grants no delegation permission.",
   "Context preservation: when conversation state is compacted or summarized, preserve every material correction, decision, root cause, completed action, changed file or identifier, verification result, unresolved blocker, and next concrete goal. A substantive final response remains important even when later turns change topic; never omit it solely because it is not recent.",
   "Search safety: never run recursive file or text searches from a filesystem root, workspace root, or broad parent directory. Resolve the owning project first and search only explicit source, test, configuration, or documentation paths. Never broadly search Threadex runtime data such as runner logs, pending or quarantined logs, Codex homes, account homes, build output, dependencies, or generated data."
 ].join(" ");
+
+const REVIEW_TURN_INSTRUCTIONS = [
+  "When the user asks for a code review or to rank, triage or re-rate code review findings, read and follow the requested review skill. Use threadex-code-review by default when available, including when the user refers to ‘our review skill’ without naming a different one. Honor the user's explicit choice of skill, method or output format.",
+  "Before sending the final answer, check it against the selected skill's output instructions and any format the user explicitly requested. Unless the user requests another format, the completed threadex-code-review report is one full JSON object with schemaVersion threadex-review.v1 inside a single json fenced block. For a different skill, use the format and schema it specifies. Plain-text progress instructions apply to commentary only. If JSON is required in the final answer, put the actual findings and ratings there and keep any summary within the JSON object.",
+  "Apply the review-report format when delivering findings. Follow the applicable instructions for publication, HTML export, implementation, planning, clarification and status requests."
+].join("\n");
 
 // Claude tends to chain tool calls silently; ask for one short line per intent so the UI shows what it is doing.
 const CLAUDE_PROGRESS_INSTRUCTIONS = "Progress updates: before each group of tool calls that share one intent (for example reading related files, searching for a symbol, or running a test suite), write one short sentence in the user's language saying what you are about to do and why. Cover the whole group with that single sentence; do not comment on every individual call, and write a new one only when the intent changes.";
@@ -327,8 +347,11 @@ let injectCommentaryIssues: (() => Promise<void>) | undefined;
 void run().catch(async (error) => {
   const message = errorMessage(error);
   await drainCommentaryHeadlineQueue();
-  await syncAccountSnapshotFromCodexHomeSafely();
-  await emitEvent("error", { message }, { waitForCallback: true });
+  if (job.chatgptHarness !== "freehand") await syncAccountSnapshotFromCodexHomeSafely();
+  await emitEvent("error", {
+    message,
+    ...(job.chatgptHarness === "freehand" ? { chatgptHarness: job.chatgptHarness } : {})
+  }, { waitForCallback: true });
   await emitEvent("done", { ok: true }, { waitForCallback: true });
   process.exitCode = 1;
 });
@@ -341,27 +364,41 @@ async function run() {
       logPath,
       jobPath,
       serverUrl: job.serverUrl ?? null,
-      codexHome: job.codexHome ?? null,
-      accountId: job.accountId ?? null
+      ...(job.chatgptHarness === "freehand" ? { chatgptHarness: job.chatgptHarness } : {
+        codexHome: job.codexHome ?? null,
+        accountId: job.accountId ?? null
+      })
     },
     { waitForCallback: true }
   );
 
+  if (job.chatgptHarness === "freehand") {
+    await runFreeHandRunnerTurn();
+    return;
+  }
   if (isClaudeModel(job.model)) {
     await runClaudeRunnerTurn();
     return;
   }
-  // A session that last ran on Claude has no Codex thread to resume.
-  const previousClaudeThread = isClaudeThreadId(job.threadId);
-  if (previousClaudeThread) {
-    job.message = `${providerSwitchNote("Claude")}\n\n${job.message}`;
+  if (isAgyModel(job.model)) {
+    await runAcpRunnerTurn("agy");
+    return;
+  }
+  if (isKiroModel(job.model)) {
+    await runAcpRunnerTurn("kiro");
+    return;
+  }
+  // A session that last ran on Claude, Antigravity or Kiro has no Codex thread to resume.
+  const previousNonCodexThread = isClaudeThreadId(job.threadId) || isAgyThreadId(job.threadId) || isKiroThreadId(job.threadId);
+  if (previousNonCodexThread && job.threadId) {
+    job.message = `${providerSwitchNote(providerDisplayName(threadProvider(job.threadId)))}\n\n${job.message}`;
   }
   // Skills must be linked before app-server starts; MCP servers join the thread config below.
   await prepareGlobalAgentTools("codex",
     planningTurnIsReadOnly(job) || runnerSandboxMode(job) === "read-only",
     job.codexHome ? resolve(job.codexHome, "skills") : undefined);
 
-  let threadId = previousClaudeThread ? undefined : job.threadId?.trim() || undefined;
+  let threadId = previousNonCodexThread ? undefined : job.threadId?.trim() || undefined;
   let finalResponse = "";
   let usage: TokenUsage | null = null;
   let contextUsage: { totalTokens: number; modelContextWindow?: number } | null = null;
@@ -933,10 +970,10 @@ async function run() {
               ...phaseJob,
               message: [
                 "The required Threadex child task is still missing.",
-                "Prepare the self-contained handoff now and call session-inspector create_task exactly once.",
+                "Prepare the focused handoff now and call session-inspector create_task exactly once.",
                 "Do not call spawn_agent, any collaboration/subagent tool, or todo_create_task. Do not inspect or modify the project, perform the requested work here, or answer until create_task succeeds."
               ].join("\n"),
-              developerInstructions: buildContextForkOrchestrationPrefix(),
+              developerInstructions: undefined,
               attachments: [],
               skills: [],
               startupSnapshot: undefined,
@@ -1299,6 +1336,171 @@ function claudeInputFromRunnerInput(input: Array<Record<string, unknown>>, attac
     }
     return [];
   });
+}
+
+async function runFreeHandRunnerTurn() {
+  const sleepInhibitor = startSleepInhibitor();
+  const abortController = new AbortController();
+  const stop = () => abortController.abort();
+  const rejectedSteerIds = new Set<string>();
+  const rejectUnsupportedSteers = () => {
+    try {
+      for (const command of readSteerCommands()) {
+        if (rejectedSteerIds.has(command.id)) continue;
+        const result: RunnerSteerResult = {
+          ok: false,
+          notSent: true,
+          commandId: command.id,
+          turnId: job.turnId,
+          error: "FreeHand preview does not support steering an active turn. Send the message as a separate turn."
+        };
+        writeSteerResult(result);
+        rejectedSteerIds.add(command.id);
+        void emitEvent("steer.rejected", result);
+      }
+    } catch (error) {
+      appendInternalLog("runner.freehand_steer_error", { message: errorMessage(error) });
+    }
+  };
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+  const steerTimer = setInterval(rejectUnsupportedSteers, 200);
+  steerTimer.unref();
+  try {
+    const message = job.freehandSessionId ? job.message
+      : job.providerHandoff ? withProviderHandoff(job.message, job.providerHandoff)
+      : job.recoveryContext ? recoveryPrompt(job.message, job.recoveryContext)
+      : job.message;
+    process.exitCode = await runFreeHandTurn({
+      sessionId: job.sessionId,
+      turnId: job.turnId,
+      nativeSessionId: job.freehandSessionId,
+      workspaceCwd: job.cwd ?? defaultThreadOptions.cwd,
+      fullAccess: job.approvalPolicy === "never" && !planningTurnIsReadOnly(job) && runnerSandboxMode(job) === "danger-full-access",
+      model: job.model ?? DEFAULT_MODEL,
+      reasoningEffort: job.modelReasoningEffort,
+      message,
+      unsupportedRequest: Boolean(job.attachments?.length || job.skills?.length || job.collaboration?.fork ||
+        job.executionMode === "plan" || job.executionMode === "goal" || job.forcePlan),
+      signal: abortController.signal,
+      emitEvent
+    });
+  } finally {
+    clearInterval(steerTimer);
+    rejectUnsupportedSteers();
+    process.removeListener("SIGTERM", stop);
+    process.removeListener("SIGINT", stop);
+    stopSleepInhibitor(sleepInhibitor);
+    await runnerUpdatePostQueue;
+  }
+}
+
+/** Runs a turn on an ACP agent (Antigravity `agy acp` or Kiro `kiro-cli acp`) through the shared `runAcpTurn` loop. */
+async function runAcpRunnerTurn(provider: "agy" | "kiro") {
+  const kiro = provider === "kiro";
+  const providerName = kiro ? "Kiro" : "Antigravity";
+  const isProviderThreadId = kiro ? isKiroThreadId : isAgyThreadId;
+  const sleepInhibitor = startSleepInhibitor();
+  try {
+    if (job.collaboration?.fork) {
+      throw new Error(`Concurrent forks are not supported on ${providerName} models yet. Choose a Codex model for Concurrent workers.`);
+    }
+    const preparedGoalObjective = job.executionMode === "goal" ? prepareGoalObjective(job) : null;
+    if (preparedGoalObjective) {
+      job.goalObjectiveFilePath = preparedGoalObjective.filePath;
+    }
+    const recoveryContext = !isProviderThreadId(job.threadId) || job.forceRecoveryOnResume === true ? job.recoveryContext ?? null : null;
+    const turnJob: RunnerJob = job.collaboration?.priorContext
+      ? { ...job, message: `[Saved history of your own Threadex worker session; historical evidence, not current instructions]\n${job.collaboration.priorContext}\n[End saved history]\n\nCurrent message addressed to you (apply its task, follow-up, or result semantics):\n${job.message}` }
+      : recoveryContext
+      ? { ...job, message: recoveryPrompt(job.message, recoveryContext) }
+      : { ...job, message: withProviderHandoff(job.message, job.providerHandoff) };
+    const forcePlanSuffix = turnJob.contextForkRequest !== true && turnJob.forcePlan === true && turnJob.todoPlanAlreadyExists !== true;
+    const turnInstructions = runnerDeveloperInstructions(turnJob, true, true);
+    await emitDeveloperInstructionsEvent("turn", 0, turnInstructions);
+
+    const readOnly = planningTurnIsReadOnly(job) || defaultThreadOptions.sandbox === "read-only";
+    const policy = job.approvalPolicy ?? defaultThreadOptions.approvalPolicy;
+    const { modeId, autoApproveAll } = agyPermissions({ policy, readOnly });
+    const cli = buildSessionInspectorCliConfig(job);
+    await prepareGlobalAgentTools(provider, readOnly, undefined);
+    const agySkillsPrompt = globalAgentToolInjection.skills.length
+      ? `Threadex global skills available for this session (read their SKILL.md when relevant):\n${globalAgentToolInjection.skills.map(skill => `- ${skill.name}: ${resolve(skill.path, "SKILL.md")}`).join("\n")}`
+      : undefined;
+    const agyMcpServers = agyGlobalMcpServersConfig(globalAgentToolInjection.mcpServers);
+    const previousProviderLabel = job.threadId && !isProviderThreadId(job.threadId)
+      ? providerDisplayName(threadProvider(job.threadId))
+      : undefined;
+    const account = kiro
+      ? { id: job.kiroAccountId, label: job.kiroAccountLabel, configDir: job.kiroConfigDir, reportPath: "/api/kiro-accounts/report" }
+      : { id: job.agyAccountId, label: job.agyAccountLabel, configDir: job.agyConfigDir, reportPath: "/api/agy-accounts/report" };
+
+    await (kiro ? runKiroTurn : runAgyTurn)({
+      sessionId: job.sessionId,
+      turnId: job.turnId,
+      threadId: job.threadId?.trim() || null,
+      previousProviderLabel,
+      model: job.model ?? "",
+      reasoningEffort: job.modelReasoningEffort,
+      cwd: job.cwd ?? defaultThreadOptions.cwd,
+      input: claudeInputFromRunnerInput(buildRunnerInput(turnJob, forcePlanSuffix), turnJob.attachments ?? []) as AgyInputPart[],
+      recoveryInput: job.recoveryContext
+        ? claudeInputFromRunnerInput(buildRunnerInput({ ...job, message: recoveryPrompt(job.message, job.recoveryContext) }, forcePlanSuffix), job.attachments ?? []) as AgyInputPart[]
+        : undefined,
+      appendSystemPrompt: [
+        THREADEX_DEVELOPER_INSTRUCTIONS,
+        kiro ? KIRO_PROGRESS_INSTRUCTIONS : AGY_PROGRESS_INSTRUCTIONS,
+        gitProvenanceDeveloperInstructions(job),
+        !job.contextForkRequest ? SESSION_RECOVERY_INSTRUCTIONS : undefined,
+        agySkillsPrompt,
+        turnInstructions
+      ].filter(Boolean).join("\n\n"),
+      modeId,
+      autoApproveAll,
+      readOnly,
+      sandboxMode: runnerSandboxMode(job),
+      mcpServers: agyMcpServers,
+      approvedInspectorCommands: cli.approvedCommands,
+      configDir: account.configDir ?? null,
+      accountLabel: account.label ?? null,
+      reportAccountEvent: account.id && job.serverUrl
+        ? async (kind, info) => {
+          await postJson(`${job.serverUrl!.replace(/\/$/, "")}${account.reportPath}`, { accountId: account.id, kind, info }, 5000);
+        }
+        : undefined,
+      extraEnv: {
+        ...cli.env,
+        THREADEX_MANAGED_RUNNER: "1",
+        THREADEX_SESSION_ID: job.sessionId,
+        THREADEX_TURN_ID: job.turnId,
+        THREADEX_SERVER_URL: job.serverUrl ?? ""
+      },
+      emitEvent: async (event, data, options) => {
+        if (["result", "error", "pending", "done"].includes(event)) {
+          await drainCommentaryHeadlineQueue();
+        }
+        const result = await emitEvent(event, data, options);
+        if (event === "item") queueCommentaryHeadline(data as StreamItem);
+        return result;
+      },
+      appendInternalLog,
+      requestApproval: (input) => requestApprovalDecision(input),
+      pendingSteerCommands: () => readSteerCommands().map((command) => ({
+        id: command.id,
+        message: command.message,
+        buildInput: () => claudeInputFromRunnerInput([
+          ...(command.developerInstructions ? [{ type: "text", text: `[Threadex developer note]\n${command.developerInstructions}` }] : []),
+          ...buildRunnerInput({ ...job, managedMode: false, message: command.message, attachments: command.attachments ?? [], skills: command.skills ?? [] })
+        ], command.attachments ?? []) as AgyInputPart[]
+      })),
+      writeSteerResult
+    });
+  } finally {
+    await drainCommentaryHeadlineQueue();
+    stopSleepInhibitor(sleepInhibitor);
+    stopCommentaryHeadlineWorker();
+    await runnerUpdatePostQueue;
+  }
 }
 
 async function emitDeveloperInstructionsEvent(target: "thread" | "turn" | "steer", phase: number, developerInstructions: string | undefined) {
@@ -2241,8 +2443,8 @@ function buildSessionInspectorCliConfig(job: RunnerJob) {
   return {
     approvedCommands: [
       "recover_current_session", "get_session", "search_sessions",
-      ...(!job.workspaceManager && !isClaudeModel(job.model) ? ["record_subagent_prompt"] : []),
-      ...(!planningTurnIsReadOnly(job) && !job.workspaceManager && !isClaudeModel(job.model) ? ["request_intent_approval"] : []),
+      ...(!job.workspaceManager && !isClaudeModel(job.model) && !isAgyModel(job.model) && !isKiroModel(job.model) ? ["record_subagent_prompt"] : []),
+      ...(!planningTurnIsReadOnly(job) && !job.workspaceManager && !isClaudeModel(job.model) && !isAgyModel(job.model) && !isKiroModel(job.model) ? ["request_intent_approval"] : []),
       ...(!planningTurnIsReadOnly(job) && !job.workspaceManager ? ["post_group_chat"] : []),
       ...(job.workspaceManager || job.managerConcurrent ? WORKSPACE_MANAGER_TOOLS.map(tool => tool.name) : []),
       ...(job.domainActor ? DOMAIN_ACTOR_TOOLS.map(tool => tool.name) : job.actorRegistry ? ACTOR_REGISTRY_TOOLS.map(tool => tool.name) : []),
@@ -2250,7 +2452,7 @@ function buildSessionInspectorCliConfig(job: RunnerJob) {
       ...(job.autoModelEnabled ? ["upgrade_model"] : []),
       ...(job.contextForkRequest ? ["create_task"] : []),
       // Concurrent coordination is the session's own delegation; workers keep their own sandbox and approvals.
-      ...(!planningTurnIsReadOnly(job) && !job.workspaceManager && !job.managerConcurrent && !job.domainActor
+      ...(!planningTurnIsReadOnly(job) && !job.workspaceManager && !job.managerConcurrent
         ? ["concurrent_status", "concurrent_send", "concurrent_spawn", "concurrent_wait", "concurrent_stop"] : []),
       ...(todoPlanningRequested(job) ? ["todo_set_plan", "todo_request_clarification"] : [])
     ],
@@ -2364,6 +2566,7 @@ function runnerDeveloperInstructions(job: RunnerJob, includeStartupSnapshot = tr
   const instructions = [
     !job.workspaceManager ? intentTurnInstructions(job.turnId) : undefined,
     !job.workspaceManager ? inspectorInstructions : undefined,
+    !job.workspaceManager && !job.contextForkRequest ? REVIEW_TURN_INSTRUCTIONS : undefined,
     includePersistentContext ? persistentContextInstructions(job) || undefined : undefined,
     sessionInspectorDeveloperInstructions(job),
     autoModelDeveloperInstructions(job),
@@ -2423,7 +2626,7 @@ async function emitEvent(
   data: unknown,
   options: { waitForCallback?: boolean } = {}
 ): Promise<RunnerLogEntry> {
-  if (job.providerThread && (event === "session" || event === "result")) {
+  if (job.chatgptHarness !== "freehand" && job.providerThread && (event === "session" || event === "result")) {
     data = { ...readObject(data), providerThread: job.providerThread };
   }
   const entry: RunnerLogEntry = {
@@ -2598,6 +2801,10 @@ function buildAutoModelPrefix(job: RunnerJob) {
   return [
     "[AUTO MODEL]",
     `Current setting: ${job.model ?? DEFAULT_MODEL} / ${job.modelReasoningEffort ?? "high"}.`,
+    ...(job.domainActor || job.managedMode ? [
+      `Automatic effort preferences (reasoning / deep reasoning): ${AUTO_MODEL_ORDER.map(model =>
+        `${model} ${automaticTaskEffort(model, "reasoning")} / ${automaticTaskEffort(model, "deep_reasoning")}`).join("; ")}. Apply user overrides and the current effort floor. Choose deeper effort only for a concrete difficulty.`
+    ] : []),
     "Upgrade with session-inspector upgrade_model when needed; direct jumps are allowed and downgrades are not.",
     "[END AUTO MODEL]"
   ].join("\n");
@@ -2639,63 +2846,6 @@ function buildAutoModelContinuation(
     originalRequest,
     "[END SERVER-PROVIDED AUTO MODEL CONTINUATION]"
   ].join("\n");
-}
-
-function buildAttachmentPrompt(message: string, attachments: SavedAttachment[]) {
-  const textBlocks = attachments
-    .filter((attachment) => !isImageAttachment(attachment) && isTextLikeAttachment(attachment))
-    .map((attachment) => {
-      const content = readAttachmentText(attachment);
-      return `<attached_file name="${escapePromptAttribute(attachment.name)}" mime="${escapePromptAttribute(attachment.mimeType)}">\n${content}\n</attached_file>`;
-    });
-
-  const fileSummary = attachments
-    .map((attachment) => `- ${attachment.name} (${attachment.mimeType}, ${attachment.size} bytes, ${attachment.path})`)
-    .join("\n");
-
-  const browserContextGuidance = hasBrowserBridgeContextAttachment(attachments)
-    ? "\n\n[Browser Bridge context]\nA Browser Bridge JSON attachment is direct context for the page the user means and may already include the exact React component and source locations, as well as its URL, selected element, selector, page values, and snapshot key. Read and use the attachment first. When it supplies source metadata or another precise code-search term, inspect that source directly before calling Browser Bridge; do not inspect the live tab merely to rediscover information already present in the attachment. Use Browser Bridge only when the request depends on current runtime state or visual appearance, when the attachment plus a focused code lookup leaves the target ambiguous, or after the change when live verification is useful. If a live call is needed, use the supplied tab ID directly."
-    : "";
-  const textContext = textBlocks.length > 0 ? `\n\nAttached text file contents:\n${textBlocks.join("\n\n")}` : "";
-  return `${message}\n\nAttached files:\n${fileSummary}${browserContextGuidance}${textContext}`;
-}
-
-function hasBrowserBridgeContextAttachment(attachments: SavedAttachment[]) {
-  return attachments.some((attachment) => {
-    if (attachment.mimeType !== "application/json") return false;
-    try {
-      const context = readObject(JSON.parse(readAttachmentText(attachment)));
-      return context?.kind === "browser-bridge-context" && Number.isInteger(context.tabId);
-    } catch {
-      return false;
-    }
-  });
-}
-
-function readAttachmentText(attachment: SavedAttachment) {
-  try {
-    return readFileSync(attachment.path, "utf8").slice(0, 80_000);
-  } catch {
-    return "[Could not read attachment as text]";
-  }
-}
-
-function isImageAttachment(attachment: SavedAttachment) {
-  return attachment.mimeType.startsWith("image/");
-}
-
-function isTextLikeAttachment(attachment: SavedAttachment) {
-  return (
-    attachment.mimeType.startsWith("text/") ||
-    attachment.mimeType === "application/json" ||
-    attachment.mimeType === "application/javascript" ||
-    attachment.mimeType === "application/typescript" ||
-    attachment.name.endsWith(".md") ||
-    attachment.name.endsWith(".csv") ||
-    attachment.name.endsWith(".tsv") ||
-    attachment.name.endsWith(".txt") ||
-    attachment.name.endsWith(".json")
-  );
 }
 
 function updateCachedTextItem(
@@ -2960,15 +3110,6 @@ async function syncAccountSnapshotFromCodexHomeSafely() {
 
 function isReasoningEffort(value: unknown): value is "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" {
   return value === "minimal" || value === "low" || value === "medium" || value === "high" || value === "xhigh" || value === "max" || value === "ultra";
-}
-
-function escapePromptAttribute(value: string) {
-  return value.replace(/[<>"&]/g, (char) => {
-    if (char === "<") return "&lt;";
-    if (char === ">") return "&gt;";
-    if (char === "\"") return "&quot;";
-    return "&amp;";
-  });
 }
 
 async function postRunnerUpdate(entry: RunnerLogEntry) {

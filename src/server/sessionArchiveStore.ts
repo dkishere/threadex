@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
+import type { ModelProvider } from "../modelCatalog";
 import type { ActorRoom } from "../domainActors";
 import type { SessionDbConnection } from "./sessionDb";
+import { threadProviderSql } from "./sessionProviderThreads";
 
 export const SESSION_ARCHIVE_FORMAT = "gzip+json";
 export const SESSION_ARCHIVE_FORMAT_VERSION = 1;
@@ -11,7 +13,7 @@ const ARCHIVE_TABLES = new Set(["sessions", "session_archive", "session_archive_
 const ACTIVE_ACTOR_WORK = new Set(["claimed", "assigned", "started", "needs_user"]);
 
 export type SessionArchiveReason = "manual" | "auto";
-export type SessionNativeThread = { provider: "codex" | "claude"; threadId: string; nativeHome: string; cwd: string };
+export type SessionNativeThread = { provider: ModelProvider; threadId: string; nativeHome: string; cwd: string };
 export type NativeArchiveOutcome = SessionNativeThread & { status: "archived" | "not_found" | "unsupported"; detail?: string };
 export type SessionArchivePayload = {
   formatVersion: number; sessionId: string; archivedAt: string;
@@ -71,12 +73,12 @@ export async function listSessionNativeThreads(connection: SessionDbConnection, 
   const rows = await (await connection.run(`SELECT p.provider, p.thread_id, p.native_home, p.cwd
       FROM session_provider_thread p WHERE p.session_id = $sessionId
     UNION
-    SELECT CASE WHEN starts_with(s.thread_id, 'claude:') THEN 'claude' ELSE 'codex' END, s.thread_id, w.codex_home, s.cwd
+    SELECT ${threadProviderSql("s.thread_id")}, s.thread_id, w.codex_home, s.cwd
       FROM sessions s JOIN workspaces w ON w.id = s.workspace_id
       WHERE s.id = $sessionId AND s.thread_id IS NOT NULL AND btrim(s.thread_id) <> ''
         AND NOT EXISTS (SELECT 1 FROM session_provider_thread p WHERE p.session_id = s.id AND p.thread_id = s.thread_id)`,
   { sessionId })).getRowObjectsJS();
-  return rows.map(row => ({ provider: row.provider === "claude" ? "claude" : "codex", threadId: String(row.thread_id),
+  return rows.map(row => ({ provider: row.provider === "claude" || row.provider === "agy" || row.provider === "kiro" ? row.provider : "codex", threadId: String(row.thread_id),
     nativeHome: String(row.native_home ?? ""), cwd: String(row.cwd ?? "") }));
 }
 

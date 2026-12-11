@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { canInlineWorkspaceFile, resolveWorkspaceFilePath } from "./workspaceFiles";
+import { canInlineWorkspaceFile, resolveCodexGeneratedImagePath, resolveWorkspaceFilePath } from "./workspaceFiles";
 
 test("resolves relative and absolute files only within a workspace", () => {
   const root = "/Volumes/dev/tools/session-manager";
@@ -56,4 +56,29 @@ test("only allows passive raster formats to render inline", () => {
   assert.equal(canInlineWorkspaceFile("concept.webp"), true);
   assert.equal(canInlineWorkspaceFile("active.svg"), false);
   assert.equal(canInlineWorkspaceFile("active.html"), false);
+});
+
+test("resolves generated raster images only from the requested workspace home and session thread", async (context) => {
+  const fixtureDirectory = realpathSync(mkdtempSync(join(tmpdir(), "threadex-generated-images-")));
+  context.after(() => rmSync(fixtureDirectory, { recursive: true, force: true }));
+  const codexHome = join(fixtureDirectory, "codex-home");
+  const nativeThreadId = "01a2094e-b53c-7850-9155-fa69d2b8218a";
+  const imageDirectory = join(codexHome, "generated_images", nativeThreadId);
+  mkdirSync(imageDirectory, { recursive: true });
+  const generatedImage = join(imageDirectory, "exec-image.png");
+  const nonImage = join(imageDirectory, "private.txt");
+  const outsideImage = join(fixtureDirectory, "private.png");
+  const symlinkedImage = join(imageDirectory, "symlink.png");
+  writeFileSync(generatedImage, "");
+  writeFileSync(nonImage, "");
+  writeFileSync(outsideImage, "");
+  symlinkSync(outsideImage, symlinkedImage);
+
+  const ownsThread = async (threadId: string) => threadId === nativeThreadId;
+  assert.equal(await resolveCodexGeneratedImagePath(codexHome, generatedImage, ownsThread), generatedImage);
+  assert.equal(await resolveCodexGeneratedImagePath(codexHome, generatedImage, () => false), null);
+  assert.equal(await resolveCodexGeneratedImagePath(join(fixtureDirectory, "another-home"), generatedImage, ownsThread), null);
+  assert.equal(await resolveCodexGeneratedImagePath(codexHome, nonImage, ownsThread), null);
+  assert.equal(await resolveCodexGeneratedImagePath(codexHome, symlinkedImage, ownsThread), null);
+  assert.equal(await resolveCodexGeneratedImagePath(codexHome, join(imageDirectory, "missing.png"), ownsThread), null);
 });

@@ -5,7 +5,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  GlobalAgentTools, REDACTED_SECRET_VALUE, claudeGlobalMcpServersConfig, codexGlobalMcpServersConfig,
+  GlobalAgentTools, REDACTED_SECRET_VALUE, agyGlobalMcpServersConfig, claudeGlobalMcpServersConfig, codexGlobalMcpServersConfig,
   createGlobalAgentToolsRouter, resolveGlobalAgentToolInjection, syncGlobalSkillLinks, writePrivateClaudeMcpConfig
 } from "./globalAgentTools";
 
@@ -40,7 +40,7 @@ test("API stores secrets privately, returns them redacted and keeps them when th
     const body = await saved.json();
     assert.equal(JSON.stringify(body).includes("secret"), false);
     assert.deepEqual(body.config.mcpServers[0].env, { API_TOKEN: REDACTED_SECRET_VALUE });
-    assert.deepEqual(body.config.mcpServers[0].providers, ["codex", "claude"]);
+    assert.deepEqual(body.config.mcpServers[0].providers, ["codex", "claude", "agy", "kiro"]);
     assert.equal(body.config.skills[0].enabled, true);
     assert.equal(statSync(paths.configPath).mode & 0o777, 0o600);
 
@@ -130,6 +130,10 @@ test("provider MCP configs use each CLI's own schema", () => {
     docs: { type: "stdio", command: process.execPath, args: ["server.js"], env: { API_TOKEN: "secret-token-value" } },
     remote: { type: "http", url: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer secret-header" } }
   });
+  assert.deepEqual(agyGlobalMcpServersConfig(servers), [
+    { name: "docs", command: process.execPath, args: ["server.js"], env: [{ name: "API_TOKEN", value: "secret-token-value" }] },
+    { type: "http", name: "remote", url: "https://mcp.example.com/mcp", headers: [{ name: "Authorization", value: "Bearer secret-header" }] }
+  ]);
 });
 
 test("private Claude MCP config file is owner-only and removed on cleanup", () => {

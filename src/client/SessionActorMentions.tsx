@@ -90,8 +90,8 @@ export function useSessionActorMentions(sessionId: string | null, input: string)
   };
 }
 
-export function SessionActorMentionChips({ actors, sendingNames, disabled, onRemove }: {
-  actors: SessionMentionActor[]; sendingNames: string[] | null; disabled?: boolean; onRemove: (actor: SessionMentionActor) => void;
+export function SessionActorMentionChips({ actors, sendingNames, disabledReason, onRemove }: {
+  actors: SessionMentionActor[]; sendingNames: string[] | null; disabledReason?: string; onRemove: (actor: SessionMentionActor) => void;
 }) {
   if (!actors.length && !sendingNames) return null;
   const hint = sendingNames ? `Handing off to ${sendingNames.map(name => `@${name}`).join(", ")}…` : sessionActorMentionHint(actors);
@@ -100,7 +100,7 @@ export function SessionActorMentionChips({ actors, sendingNames, disabled, onRem
       {actors.map(actor => <li key={actor.id} className="session-actor-mention-chip">
         <ActorMentionAvatar actor={actor} />
         <span className="session-actor-mention-name">{actor.name}</span>
-        <button type="button" disabled={disabled} aria-label={`Remove @${actor.name}`} title={`Remove @${actor.name}`}
+        <button type="button" disabled={Boolean(disabledReason)} aria-label={`Remove @${actor.name}`} title={disabledReason ?? `Remove @${actor.name}`}
           onMouseDown={event => event.preventDefault()} onClick={() => onRemove(actor)}><X aria-hidden="true" /></button>
       </li>)}
     </ul>}

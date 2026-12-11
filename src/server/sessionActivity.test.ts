@@ -52,3 +52,33 @@ test("session display includes background work and Concurrent parents, and clear
     assert.deepEqual(await store.listActiveSessionExecutionStatuses(), {});
   } finally { await store.close(); }
 });
+
+test("Concurrent members parked on a usage limit or login do not display as running", async () => {
+  const store = new SessionStore(`/private/tmp/session-activity-${randomUUID()}`);
+  await store.ready();
+  try {
+    for (const id of ["main", "worker"]) {
+      await store.upsertSession({ id, workspaceId: "default", cwd: "/private/tmp", title: id });
+    }
+    await store.changeCollaboration("group", {
+      id: "group", workspaceId: "default", mainSessionId: "main", revision: 0,
+      created: new Date().toISOString(), updated: new Date().toISOString(), lease: null,
+      messages: [], results: [], members: ["main", "worker"].map(id => ({
+        localId: id, sessionId: id, task: id, sourceSessionId: "main", sourceTurnId: null,
+        fork: null, model: "gpt-6", effort: "low", stopped: false, observed: {}
+      }))
+    }, () => {});
+    await store.recordSessionTurn({ id: "main-turn", sessionId: "main", userInput: "Work",
+      agentResponse: "Account or workspace credits exhausted.", tokenIn: 0, tokenOut: 0,
+      status: "todo", pendingReason: "rate_limit" });
+    await store.recordSessionTurn({ id: "worker-turn", sessionId: "worker", userInput: "Work",
+      agentResponse: "Waiting for account login.", tokenIn: 0, tokenOut: 0,
+      status: "todo", pendingReason: "auth" });
+    assert.deepEqual(await store.listActiveSessionExecutionStatuses(), {});
+    assert.deepEqual(await store.listWorkspaceMonitorSessions(), []);
+
+    await store.updateSessionTurn({ id: "worker-turn", status: "todo", pendingReason: "queued",
+      agentResponse: "", tokenIn: 0, tokenOut: 0 });
+    assert.deepEqual(await store.listActiveSessionExecutionStatuses(), { main: "running", worker: "running" });
+  } finally { await store.close(); }
+});

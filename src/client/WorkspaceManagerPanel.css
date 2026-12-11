@@ -144,7 +144,7 @@
 .chat:is([data-workspace-manager="true"], [data-actor-view="true"]) > .composer:not(.actor-room-composer) .composer-gears,
 .chat:is([data-workspace-manager="true"], [data-actor-view="true"]) > .composer:not(.actor-room-composer) .composer-suggestions,
 .chat:is([data-workspace-manager="true"], [data-actor-view="true"]) > .composer:not(.actor-room-composer) .composer-bar > button:not(.send-button):not(.composer-edit-action) { display: none; }
-.chat:is([data-workspace-manager="true"], [data-actor-view="true"]) > .composer:not(.actor-room-composer) .composer-bar { position: sticky; bottom: 0; z-index: 2; margin-left: -12px; }
+.chat:is([data-workspace-manager="true"], [data-actor-view="true"]) > .composer:not(.actor-room-composer) .composer-toolbar-row { position: sticky; bottom: 0; z-index: 2; }
 .chat:is([data-workspace-manager="true"], [data-actor-view="true"]) > .composer .composer-upload:focus-visible { outline: 2px solid #2563eb; border-radius: 4px; }
 .chat[data-workspace-manager="true"] > .composer > .queued-prompts {
   display: grid;

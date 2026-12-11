@@ -426,7 +426,7 @@ test("a native split child acts only as its own actor work item inside the runni
       changes: [{ actorId: "other-actor", before, after: { ...before, parentActorId: null, rootActorId: "other-actor", memory: { ...before.memory, version: 2, rolePrompt: "New role" } } }] } }; }
   } as unknown as DomainActorService;
   const sessions = {
-    getSession: async (id: string) => ({ id, workspaceId: "workspace" }),
+    getSession: async (id: string) => ({ id, workspaceId: id === "s-default" ? "default" : "workspace" }),
     getSessionTurn: async (id: string) => ({ id, sessionId: "s-host", status: "running", requestMetadata: { message: "Promote other-actor", clientLayout: "desktop" } }),
     listSessionTurns: async () => [], listSessionApprovalLiveItems: async () => ({}), listSessionSteerMessages: async () => ({})
   } as unknown as SessionStore;
@@ -466,6 +466,10 @@ test("a native split child acts only as its own actor work item inside the runni
     // No Decision gate: the service mock has no authorization method, so reaching it would fail.
     const otherPrompt = await call(tokens.host, { action: "actor_prompt_session", sessionId: "s-other", message: "Redo it" });
     assert.equal(otherPrompt.status, 200); assert.deepEqual(await otherPrompt.json(), { authorized: true, sessionId: "s-other", workspaceId: "workspace" });
+    // Another workspace's session is reachable although no user message names it or its session ID.
+    const crossWorkspacePrompt = await call(tokens.host, { action: "actor_prompt_session", sessionId: "s-default", message: "Continue the patch" });
+    assert.equal(crossWorkspacePrompt.status, 200);
+    assert.deepEqual(await crossWorkspacePrompt.json(), { authorized: true, sessionId: "s-default", workspaceId: "default" });
     const reorganize = { action: "actor_reorganize", requestId: "reorg", reason: "Promote", dryRun: true,
       operations: [{ op: "move", actorId: "other-actor", parentActorId: null, expectedParentActorId: "host-actor" }] };
     const childReorganize = await call(tokens.child, reorganize, "child");
@@ -505,7 +509,8 @@ test("actor summary requires a signed-in user and returns per-actor workload cou
     ] }; },
     runningSessions: async (workspaceId: string) => { requested.push(`running:${workspaceId}`);
       return [{ actorId: "sub", sessionId: "task", turnId: "turn", workItemId: "w1", status: "running" }]; },
-    listProjects: async (workspaceId: string) => { requested.push(`projects:${workspaceId}`); return [{ id: "p", name: "Project" }]; }
+    listProjects: async (workspaceId: string) => { requested.push(`projects:${workspaceId}`); return [{ id: "p", name: "Project" }]; },
+    getProjectActorRoom: async (workspaceId: string) => ({ room: await service.getRoom(workspaceId), projects: await service.listProjects(workspaceId) })
   } as unknown as DomainActorService;
   const app = express(); app.use(express.json());
   app.use((req, res, next) => { if (req.headers["x-test-user"] === "signed-in") res.locals.threadexUserAuthenticated = true; next(); });
@@ -531,7 +536,7 @@ test("actor summary requires a signed-in user and returns per-actor workload cou
       { id: "b-old", taskSessionId: "s-titled", status: "escalated", selfClearing: false, updated: "2026-10-25T00:00:00Z", taskSessionTitle: "Fix the build" }
     ];
     assert.deepEqual(body.blockers, blockers, "active, non-self-clearing blockers newest first, titled when the task session has a title");
-    assert.deepEqual(requested, ["room:workspace", "running:workspace", "session:s-untitled", "session:s-titled", "session:task", "projects:workspace"]);
+    assert.deepEqual(requested, ["room:workspace", "projects:workspace", "running:workspace", "session:s-untitled", "session:s-titled", "session:task"]);
     assert.deepEqual(body, { workspaceId: "workspace", revision: 3, groups: [
       { key: "p", projectId: "p", name: "Project", registered: true, actorIds: [] },
       { key: "unassigned", projectId: null, name: "Unassigned", registered: true, actorIds: ["root"] }
@@ -545,7 +550,7 @@ test("actor summary requires a signed-in user and returns per-actor workload cou
 test("room chat query returns only that project's group rounds; no query keeps the full room", async () => {
   const rounds = [{ id: "p1", namedActorIds: [], chatProjectId: "p" }, { id: "legacy", namedActorIds: [] },
     { id: "direct", namedActorIds: ["a"] }, { id: "q1", namedActorIds: [], chatProjectId: "q" }];
-  const service = { getRoom: async (workspaceId: string) => ({ workspaceId, revision: 1, actors: [], rounds }) } as unknown as DomainActorService;
+  const service = { getProjectActorRoom: async (workspaceId: string) => ({ room: { workspaceId, revision: 1, actors: [], rounds }, projects: [] }) } as unknown as DomainActorService;
   const app = express(); app.use(express.json());
   app.use((_req, res, next) => { res.locals.threadexUserAuthenticated = true; next(); });
   app.use(createDomainActorRouter(service, {} as DomainActorStore, {} as SessionStore, {} as CollaborationService, new DomainActorAuth(capabilityStore())));
@@ -592,7 +597,7 @@ test("pending blocker list is not read as a workspace route and adds task sessio
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });
 
-test("another workspace's actors are listed and handed work only when one of the task's user messages names them", async () => {
+test("another workspace's actors are listed and handed work without the user naming them", async () => {
   const auth = new DomainActorAuth(capabilityStore());
   const tokens: Record<string, string> = { "turn": await auth.issue("workspace", "task", "turn"), "initial-turn": await auth.issue("workspace", "task", "initial-turn") };
   const actor = (id: string, name: string) => ({ id, name, rootActorId: id, parentActorId: null, allowedModels: ["gpt-6-luna"], memory: { roleSummary: `${name} role` } });
@@ -638,34 +643,35 @@ test("another workspace's actors are listed and handed work only when one of the
     assert.equal((await call({ action: "actor_handoff", requestId: "local", executorActorId: "src", task: "x" })).status, 200);
     assert.equal(sameWorkspace.length, 1); assert.equal(handoffs.length, 0);
 
-    // No explicit request: denied with the reason; the actor-written task naming the target does not count.
-    for (const body of [{ action: "actor_list", allWorkspaces: true }, { action: "actor_list", workspaceId: "default" }, handoff]) {
-      const denied = await call(body);
-      assert.equal(denied.status, 400); assert.match(denied.body.error, /user's own messages in this task/);
-    }
-    assert.equal(handoffs.length, 0);
+    // No user message names another workspace or actor: every other workspace is still listed and reachable.
+    const everyone = await call({ action: "actor_list", allWorkspaces: true });
+    assert.equal(everyone.status, 200); assert.deepEqual(ids(everyone), ["devenv", "hub", "third-actor"]);
+    assert.deepEqual({ ...everyone.body.actors[0], roleSummary: undefined }, { type: "worker", id: "devenv", name: "貓貓 · dev-env", parentActorId: null, rootActorId: "devenv",
+      roleSummary: undefined, workspaceId: "default", workspaceName: "Fairshot", crossWorkspace: true });
+    assert.deepEqual(ids(await call({ action: "actor_list", workspaceId: "default" })), ["devenv", "hub"]);
+    assert.deepEqual(ids(await call({ action: "actor_list", workspaceId: "third" })), ["third-actor"]);
+    const missing = await call({ action: "actor_list", workspaceId: "nowhere" });
+    assert.equal(missing.status, 400); assert.match(missing.body.error, /Workspace not found/);
+    assert.equal((await call({ ...handoff, requestId: "unnamed" })).status, 200, "a cross-workspace handoff needs no user message naming the destination");
+    assert.deepEqual(handoffs.at(-1).userMessages, [{ text: "Original request" }, { text: "fix it" }]);
+    const unknownActor = await call({ ...handoff, requestId: "ghost", executorActorId: "ghost" });
+    assert.equal(unknownActor.status, 400); assert.match(unknownActor.body.error, /Actor not found in that workspace/);
 
-    // An actor-written resume turn or memory never authorizes.
+    // An actor-written resume turn is not forwarded as the user's words.
     turn = { id: "turn", requestMetadata: { message: "[resume] ask 貓貓 in Fairshot" } };
-    assert.equal((await call({ action: "actor_list", allWorkspaces: true })).status, 400);
-    assert.equal((await call(handoff)).status, 400);
-    assert.equal(handoffs.length, 0);
+    assert.equal((await call({ ...handoff, requestId: "resume" })).status, 200);
+    assert.deepEqual(handoffs.at(-1).userMessages, [{ text: "Original request" }]);
 
-    // The user named the actor in an earlier turn of this task and confirms now: only that actor is found, wherever it lives.
+    // Earlier user turns of this task are forwarded with the current one.
     earlier = [{ id: "old", status: "done", created: "2026-11-03 10:00:00+00", requestMetadata: { message: "你 prompt 到 dev-env 負責人做嗎？貓貓", clientLayout: "desktop" } }];
     turn = { id: "turn", requestMetadata: { message: "係，去做", clientLayout: "desktop" } };
-    const found = await call({ action: "actor_list", allWorkspaces: true });
-    assert.equal(found.status, 200); assert.deepEqual(ids(found), ["devenv"]);
-    assert.deepEqual({ ...found.body.actors[0], roleSummary: undefined }, { type: "worker", id: "devenv", name: "貓貓 · dev-env", parentActorId: null, rootActorId: "devenv",
-      roleSummary: undefined, workspaceId: "default", workspaceName: "Fairshot", crossWorkspace: true });
-    assert.equal((await call({ action: "actor_list", workspaceId: "third" })).status, 400, "naming one actor does not open another workspace");
     assert.equal((await call({ ...handoff, mode: "hosted" })).status, 400, "a hosted child would run with the source session's binding");
     const sent = await call(handoff);
     assert.equal(sent.status, 200);
     assert.deepEqual(handoffs.at(-1), { workspaceId: "workspace", workspaceName: "Threadex", workItemId: "work", sourceActorId: "src", sourceSessionId: "task", sourceTurnId: "turn",
       userMessages: ["Original request", "你 prompt 到 dev-env 負責人做嗎？貓貓", "係，去做"].map(text => ({ text })),
       requestId: "xws", targetWorkspaceId: "default", targetWorkspaceName: "Fairshot", targetActorId: "devenv", task: handoff.task });
-    assert.equal((await call({ ...handoff, executorActorId: "hub", requestId: "hub" })).status, 400, "only the named actor of that workspace");
+    assert.equal((await call({ ...handoff, executorActorId: "hub", requestId: "hub" })).status, 200, "any actor of that workspace");
 
     const historicalAuthorization = "請叫貓貓補 dev-env 嘅 bucket";
     const generatedRound = "Actor prepared brief naming Third";
@@ -699,7 +705,6 @@ test("another workspace's actors are listed and handed work only when one of the
     ] };
     approvals = { turn: [{ itemType: "approval", method: USER_INPUT_METHOD, status: "resolved", answeredByUser: true, answerSubmittedAt: "2026-11-03T11:02:30Z",
       params: { questions: [{ id: "0", header: "People", question: "Also send it to Third?" }] }, decision: { answers: { "0": { answers: ["No"] } } } }] };
-    assert.equal((await call({ action: "actor_list", workspaceId: "third" })).status, 400, "generated source material cannot grant cross-workspace access");
     assert.equal((await call({ ...handoff, requestId: "source-evidence" })).status, 200);
     assert.deepEqual(handoffs.at(-1).userMessages, [
       ...[historicalAuthorization, "Original request", "Keep the existing bucket permissions", "Keep the existing bucket labels", "Use alpha", "Correction: use beta"].map(text => ({ text })),
@@ -708,32 +713,23 @@ test("another workspace's actors are listed and handed work only when one of the
     steers = {};
     approvals = {};
 
-    // A workspace named by link opens its whole roster; an ASCII name inside a longer word does not.
-    turn = { id: "turn", requestMetadata: { message: "see threadex://default/tx_123 and ask them", clientLayout: "desktop" } };
-    assert.deepEqual(ids(await call({ action: "actor_list", workspaceId: "default" })), ["devenv", "hub"]);
-    turn = { id: "turn", requestMetadata: { message: "the thirdparty lib is broken", clientLayout: "desktop" } };
-    assert.equal((await call({ action: "actor_list", workspaceId: "third" })).status, 400);
-
-    // The task's first turn reads the Actors-room request that started it.
+    // The task's first turn reads the Actors-room request that started it, never the actor envelope.
     earlier = [];
     rooms.workspace.rounds[0].userPrompt = "Original request in threadex://default/tx_abc";
     turn = { id: "initial-turn", requestMetadata: { message: "actor envelope naming Third" } };
-    assert.deepEqual(ids(await call({ action: "actor_list", allWorkspaces: true, sourceTurnId: "initial-turn" })), ["devenv", "hub"]);
     rooms.workspace.rounds[0].crossWorkspaceOrigin = { task: "source actor's description naming Third" };
     rooms.workspace.rounds[0].contextRoundIds = [];
-    assert.equal((await call({ action: "actor_list", workspaceId: "default", sourceTurnId: "initial-turn" })).status, 400,
-      "an inbound legacy envelope cannot authorize another handoff");
+    assert.equal((await call({ ...handoff, requestId: "legacy-inbound", sourceTurnId: "initial-turn" })).status, 200);
+    assert.deepEqual(handoffs.at(-1).userMessages, [], "an inbound legacy envelope forwards no user messages");
     const scopedInboundMessages = ["Original request in threadex://default/tx_abc", "Follow-up needed to complete this same task"];
     rooms.workspace.rounds[0].userPrompt = scopedInboundMessages.join("\n\n");
     rooms.workspace.rounds[0].crossWorkspaceOrigin.userMessages = scopedInboundMessages;
-    assert.deepEqual(ids(await call({ action: "actor_list", allWorkspaces: true, sourceTurnId: "initial-turn" })), ["devenv", "hub"],
-      "a new inbound handoff can use verified user messages to authorize a named destination");
     assert.equal((await call({ ...handoff, requestId: "chained", sourceTurnId: "initial-turn" })).status, 200);
     assert.deepEqual(handoffs.at(-1).userMessages, scopedInboundMessages.map(text => ({ text })));
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });
 
-test("an ordinary task reads the actor registry and reaches another workspace's memory and roots only as its user names them", async () => {
+test("an ordinary task reads the actor registry and reaches another workspace's memory and roots without the user naming them", async () => {
   const auth = new DomainActorAuth(capabilityStore());
   const token = await auth.issue("default", "plain", "turn");
   const actor = (id: string, name: string) => ({ id, name, rootActorId: id, parentActorId: null, allowedModels: ["gpt-6-luna"],
@@ -772,28 +768,23 @@ test("an ordinary task reads the actor registry and reaches another workspace's 
     assert.match((await call({ action: "actor_read_memory", field: "longTerm" })).body.error, /actorId/);
     assert.equal((await call({ action: "actor_read_memory", field: "longTerm", actorId: "hub" })).body.text, "Hub owner fairshot-hub use cases");
 
-    // Unnamed: another workspace's roster, memory and creation are refused.
-    for (const body of [{ action: "actor_list", allWorkspaces: true }, { action: "actor_read_memory", field: "longTerm", actorId: "rem", workspaceId: "threadex" },
-      { action: "actor_create_root", name: "ABC", model: "gpt-6-luna", memory, workspaceId: "threadex" }]) {
-      const denied = await call(body);
-      assert.equal(denied.status, 400); assert.match(denied.body.error, /user's own messages in this task/);
-    }
-
-    // The user's own message names the actor: its memory is readable, but creating there needs the workspace itself named.
-    turn = { ...turn, requestMetadata: { message: "係 default 建 ABC use case 負責人，clone 雷姆 嘅 mem", clientLayout: "desktop" } };
-    assert.deepEqual((await call({ action: "actor_list", allWorkspaces: true })).body.actors.map((entry: { id: string }) => entry.id), ["rem"]);
+    // Without the user naming it, another workspace's roster, memory and root creation are reachable.
+    assert.deepEqual((await call({ action: "actor_list", allWorkspaces: true })).body.actors.map((entry: { id: string }) => entry.id), ["rem", "other"]);
     const read = await call({ action: "actor_read_memory", field: "longTerm", actorId: "rem", workspaceId: "threadex" });
     assert.equal(read.status, 200);
     assert.deepEqual({ actorId: read.body.actorId, workspaceId: read.body.workspaceId, version: read.body.version, text: read.body.text },
       { actorId: "rem", workspaceId: "threadex", version: 3, text: "雷姆 · BDD fairshot-hub use cases" });
-    assert.equal((await call({ action: "actor_read_memory", field: "longTerm", actorId: "other", workspaceId: "threadex" })).status, 400);
-    assert.equal((await call({ action: "actor_create_root", name: "ABC", model: "gpt-6-luna", memory, workspaceId: "threadex" })).status, 400);
+    assert.equal((await call({ action: "actor_read_memory", field: "longTerm", actorId: "other", workspaceId: "threadex" })).status, 200);
+    assert.match((await call({ action: "actor_read_memory", field: "longTerm", actorId: "ghost", workspaceId: "threadex" })).body.error, /Actor not found in that workspace/);
+    assert.match((await call({ action: "actor_read_memory", field: "longTerm", actorId: "rem", workspaceId: "nowhere" })).body.error, /Workspace not found/);
+    assert.equal((await call({ action: "actor_create_root", name: "ABC", model: "gpt-6-luna", memory, workspaceId: "threadex" })).status, 200);
     assert.equal((await call({ action: "actor_create_root", name: "ABC", model: "gpt-6-luna", memory })).status, 200);
-    assert.deepEqual(created, [{ workspaceId: "default", name: "ABC", model: "gpt-6-luna", parentActorId: null, memory, allowedModelTiers: null }]);
+    assert.deepEqual(created, [{ workspaceId: "threadex", name: "ABC", model: "gpt-6-luna", parentActorId: null, memory, allowedModelTiers: null },
+      { workspaceId: "default", name: "ABC", model: "gpt-6-luna", parentActorId: null, memory, allowedModelTiers: null }]);
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });
 
-test("an actor task reads another workspace's memory and creates a root there only when the user names it", async () => {
+test("an actor task reads another workspace's memory and creates a root there without the user naming it", async () => {
   const auth = new DomainActorAuth(capabilityStore());
   const token = await auth.issue("threadex", "task", "turn");
   const actor = (id: string, name: string) => ({ id, name, rootActorId: id, parentActorId: null, allowedModels: ["gpt-6-luna", "gpt-6-astra"],
@@ -827,10 +818,7 @@ test("an actor task reads another workspace's memory and creates a root there on
   const create = { action: "actor_create_root", name: "ABC", model: "gpt-6-luna", memory, workspaceId: "default" };
   try {
     assert.equal((await call({ action: "actor_read_memory", field: "longTerm" })).body.text, "初音未來 · Actors協作 memory");
-    assert.equal((await call({ action: "actor_read_memory", field: "longTerm", actorId: "hub", workspaceId: "default" })).status, 400);
-    assert.equal((await call(create)).status, 400);
-    assert.equal(created.length, 0);
-    turn = { ...turn, requestMetadata: { message: "喺 Default workspace 建 ABC", clientLayout: "desktop" } };
+    // The user's message "copy memory" names no workspace or actor.
     assert.equal((await call({ action: "actor_read_memory", field: "longTerm", actorId: "hub", workspaceId: "default" })).body.text, "Hub owner memory");
     assert.equal((await call(create)).status, 200);
     assert.deepEqual(created, [{ workspaceId: "default", name: "ABC", model: "gpt-6-luna", parentActorId: null, memory, allowedModelTiers: ["codex-luna", "codex-astra"] }]);

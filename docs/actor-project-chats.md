@@ -18,8 +18,9 @@ be shared (the Threadex workspace cwd is a root of both `session-manager` and
 - Root workers carry `projectIds?: string[]` (user decision: explicit
   assignment). Absent or `[]` means **Unassigned**. Sub-actors belong to their
   root's projects and cannot be assigned separately.
-- Nothing is backfilled: every existing worker starts Unassigned until the user
-  assigns it. Default-binding corrections belong to threadex-workspace-security.
+- When a signed-in user loads the actor roster, a registered project without
+  workers gets a root worker named `<project name> project actor`, assigned to
+  that project. Existing workers keep their assignments.
 - A worker may belong to several projects; it is listed in, and takes part in
   the chat of, each of them. Its memory and model settings are shared.
 
@@ -58,6 +59,9 @@ Registered projects for an assignment picker come from the existing
 Each group has exactly one group chat, keyed by the group `key`. The server
 partitions it; the client must request `room?chat=` and must not filter the full
 room itself.
+Project chat entries in the Workers sidebar and Settings appear when the
+project has at least two workers, counting sub-actors. Existing chat links
+can still open the chat history.
 
 - Candidates, named actors, Decision stakeholder picking, "all actors unrelated"
   re-picking, fast track, existing-session continuation candidates, the previous

@@ -6,6 +6,11 @@ import test from "node:test";
 import { buildIsolatedLunaAppServerArgs, IsolatedLunaRunner } from "./isolatedLunaRunner.js";
 import { inspectorCommand } from "./sessionInspectorCommand";
 import { githubReadArgv } from "./githubReadCommand";
+import { DEFAULT_MODEL } from "../modelCatalog";
+import { actorModelHooks } from "./domainActorRunner";
+import { answerSessionQuestion, stopSessionQuestionRunners } from "./sessionQuestion";
+import type { SessionRecord, SessionStore } from "./sessionStore";
+import { SessionSummarizer } from "./sessionSummarizer";
 
 test("isolated Luna runner starts a read-only app-server with no approval path", () => {
   assert.deepEqual(buildIsolatedLunaAppServerArgs(), [
@@ -20,6 +25,59 @@ test("isolated Luna runner starts a read-only app-server with no approval path",
     "-c", "tools.web_search=false",
     "-c", "tools.view_image=false"
   ]);
+});
+
+test("Group Chat and Side Chat send the selected Codex tier to turn/start", async () => {
+  const fixture = createFakeCodexFixture("isolated-chat-service-tier-", `
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "initialize") send({ id: request.id, result: {} });
+  if (request.method === "thread/start") send({ id: request.id, result: { thread: { id: "thread-1" } } });
+  if (request.method === "turn/start") {
+    const { serviceTierForTurn, sandboxPolicy } = request.params;
+    const text = (serviceTierForTurn ?? "inherit") + ":" + sandboxPolicy.type;
+    send({ id: request.id, result: { turn: { id: "turn-1" } } });
+    send({ method: "item/completed", params: { threadId: "thread-1", item: { type: "agentMessage", text: JSON.stringify({ text, claim: false }) } } });
+    send({ method: "turn/completed", params: { threadId: "thread-1", turn: { status: "completed" } } });
+  }
+});`);
+  const workspace = { id: "workspace", name: "Workspace", codexHome: fixture.root, cwd: fixture.root, created: "", updated: "" };
+  const store = {
+    getDomainActorRoom: async () => null,
+    getWorkspace: async () => workspace,
+    listAccounts: async () => []
+  } as unknown as SessionStore;
+  const summarizer = new SessionSummarizer(store);
+  const hooks = actorModelHooks(store, summarizer, "http://localhost");
+  const responseProfile = { model: DEFAULT_MODEL, effort: "medium" };
+  const groupInput = {
+    actor: { id: "actor", name: "Actor", workspaceId: workspace.id, rootActorId: "actor",
+      model: DEFAULT_MODEL, allowedModels: [DEFAULT_MODEL], memory: { rolePrompt: "Discuss.", roleSummary: "Discuss.", longTerm: "", rolling: "" } },
+    round: { id: "round", userPrompt: "What do you think?", namedActorIds: [], responseProfile },
+    runningSessions: [], signal: new AbortController().signal
+  } as unknown as Parameters<typeof hooks.respond>[0];
+  const session = { id: "side-chat-session", workspaceId: workspace.id, cwd: fixture.root } as SessionRecord;
+  const sideInput = { question: "What do you think?", context: { session }, workspace, serverUrl: "http://localhost", model: DEFAULT_MODEL };
+  const actor = { id: "participant", name: "Participant", model: DEFAULT_MODEL, effort: "medium", systemPrompt: "" } as const;
+  const room = { actor, participants: [actor.name], history: [], replyTo: null };
+  const sideTier = async (fastMode?: boolean, answeringActor = false) =>
+    JSON.parse((await answerSessionQuestion({ ...sideInput, fastMode, ...(answeringActor ? { room } : {}) })).answer).text;
+  try {
+    const fastRound = { ...groupInput.round, responseProfile: { ...responseProfile, fastMode: true } };
+    assert.equal((await hooks.respond({ ...groupInput, round: fastRound })).text, "fast:readOnly");
+    const retryRound = { ...fastRound, replyResponseProfiles: { [groupInput.actor.id]: { ...responseProfile, fastMode: false } } };
+    assert.equal((await hooks.respond({ ...groupInput, round: retryRound })).text, "default:readOnly");
+    assert.equal((await hooks.respond(groupInput)).text, "inherit:readOnly");
+    for (const answeringActor of [false, true]) {
+      assert.equal(await sideTier(true, answeringActor), "fast:workspaceWrite");
+      assert.equal(await sideTier(false, answeringActor), "default:workspaceWrite");
+      assert.equal(await sideTier(undefined, answeringActor), "inherit:workspaceWrite");
+    }
+  } finally {
+    summarizer.close();
+    stopSessionQuestionRunners();
+    fixture.cleanup();
+  }
 });
 
 test("structured helpers pass their schema to turn/start and keep the completed message intact", async () => {

@@ -218,12 +218,14 @@ worked, and per-assignment completion reviews could not see whether the parts fi
 together.
 
 The planner names `integrationAssignmentId`. When a plan omits it, the server picks
-the assignment with the most `dependsOn` entries. Only that assignment gets a task
-session: its actor's session hosts the split. Every other assignment is a native
+the assignment with the most `dependsOn` entries. For a hosted split, that assignment
+gets the task session and hosts the split. Every other assignment is a native
 child work item (`hostWorkItemId`, `nativeAgent`) that shares the host's session and
 initial turn identities. Execution models share the initiating prompt's provider
 group, so the host and its children always use one provider. A provider mismatch
-would fall back to a separate session. Session-to-binding lookups (`actorSessionWork`)
+would fall back to a separate session. Antigravity group assignments also get
+separate task sessions because that runner does not launch Threadex native children.
+Session-to-binding lookups (`actorSessionWork`)
 skip native children, so a child never takes over the host's identity. Hosted
 assignments cannot be reassigned to separate tasks.
 
@@ -394,10 +396,9 @@ tree. `actor_list` exposes a bounded roster for collaborator discovery.
 An ordinary task turn without an actor binding receives a per-turn capability
 that opens only `actor_list`, `actor_read_memory` (by `actorId`) and
 `actor_create_root`. Its own workspace is always readable. Actor tasks share the
-same implementation for these three tools. In both cases another workspace
-(`workspaceId`) is reachable only when one of the task's own user messages names
-that workspace, or for reads that actor; creating a root there needs the
-workspace itself named. Actor-written briefs and memory never count. A root
+same implementation for these three tools. In both cases any other existing
+workspace (`workspaceId`, or `allWorkspaces` on `actor_list`) is reachable; the
+user does not need to name it. A root
 created by an actor inherits its allowed models; one created by a task without an
 actor may run only its chosen model. Tree management, steering, handoff and
 assignment still require a system-owned binding. Workspace-manager, side chat,
@@ -428,18 +429,28 @@ intent, role fit and claim still disagree fails explicitly instead of silently
 becoming a successful opinion. Uncertain intent defaults to work, with earlier
 conversation used to resolve short follow-ups.
 
-The initiating chat composer fixes the execution provider group (Claude or GPT).
-Claim, serial reassignment and parallel delegation select a workload tier inside
-that group, subject to existing owner/executor permissions. Candidates are
-Haiku/Sonnet/Opus or Luna/6.1 Terra/Sol/Astra. 6.1 Terra is the Sonnet pair and,
-like Sonnet, is below the prompt-work floor; the Sol tier prefers 6.1 Sol, with older
-permitted models as fallbacks within the same tier (2026-10-26). No permitted tier means a
-routing failure, never a provider switch. The one exception is a model the user
-names ("用astra", "use opus"), in the current message or a selected earlier round:
-it runs whenever owner and executor allow it, even outside the composer's group,
-except for a session @mention, which stays in its session's provider. A named model
-the actors do not allow fails explicitly when it is in the current message; when it
-is inherited from an earlier round, Decision selects instead (2026-11-10).
+The group chat's gear determines the execution provider, and claim selection
+offers catalog models for that provider regardless of the claiming actor's model
+tiers. A supported model explicitly named by the user can override the gear.
+Group assignments keep this model-selection policy through dispatch and native
+child launch. Antigravity group splits open separate task sessions because the
+Antigravity runner has no Threadex native-child launch integration.
+
+Handoffs also select from the provider catalog. A same-workspace handoff uses
+the calling turn's gear by default. A supported model named by the user can
+override the gear in a separate session. Hosted handoffs use the host's
+provider and require native child support. Antigravity handoffs use a separate
+session. Cross-workspace handoffs select in the destination workspace under its
+own binding and approvals. They need no user message naming the destination:
+the source Decision judges them like a same-workspace handoff, and the target
+round receives the user's messages it selects as evidence (all of this task's
+user messages when it selects none).
+
+Direct actor chat, existing-session targets, reassignment and parallel
+delegation still validate actor model tiers.
+Existing-session @mentions stay in the session's provider. A disallowed model
+named in the current message fails explicitly on those routes. Where an earlier
+round's model is inherited, Decision may choose a permitted model instead.
 Requests without a response profile use
 the application default group. Actor model fields remain for persisted-data
 compatibility and memory maintenance, but do not bind chat or execution selection.
@@ -591,6 +602,17 @@ together. The system provides live running sessions, including sibling copies of
 the actor, rather than relying on handwritten summaries. Context loaded by the
 actor is bounded by the model context window.
 
+Maintenance and the digest return the whole memory, so its size is bounded by the
+helper model's output limit rather than storage: once a reply hits
+`max_output_tokens`, every later update fails and memory can never shrink. Memory
+therefore compacts itself (`src/server/domainActorRunner.ts`): when `longTerm` or
+`rolling` exceeds its budget (`ACTOR_MEMORY_LONG_TERM_TARGET_CHARS`,
+`ACTOR_MEMORY_ROLLING_TARGET_CHARS` in `src/domainActors.ts`), a compaction call
+that returns only those two fields runs before the update, and an update cut at
+the output limit compacts once and retries. Both prompts also carry the budget
+and current lengths. The collapse guard accepts a compacted `longTerm` down to
+half its budget.
+
 Use a separate inexpensive maintenance call after SH completion and task-turn
 completion. Failure keeps the previous memory and records the error, without
 invalidating completed work or creating a background retry loop. Completion
@@ -731,8 +753,8 @@ changes keep the separate-task path. `actor_steer` remains coordination only.
 The raw `prompt_session` command stays hidden from actor sessions because it
 bypasses the actor tree binding. `actor_prompt_session` (`sessionId`, `message`,
 optional `model` and `modelReasoningEffort`) replaces it: the server refuses
-the caller's own session and native sub-agents, and requires the user's own
-message to name a session in another workspace. There is no Decision gate:
+the caller's own session and native sub-agents. The target may belong to any
+workspace; the user does not need to name it. There is no Decision gate:
 the tool description tells the actor to prompt another session only when the
 user asks. The runner sends the prompt as a normal inter-actor turn (queued
 when the target is running).
@@ -807,11 +829,68 @@ Claim, reassignment and parallel-work selection share a capability-first rubric:
 evaluate the full assigned workload and integration/correctness risks before
 cost. Lightweight models require small, clear, self-contained low-risk work;
 substantial multi-part implementation must not be down-routed merely because
-individual edits are familiar. The selector sees the executor's actual configured
-effort, which is saved on the work reservation and normalized for the chosen
-model at launch. This does not automatically raise actor effort settings. The
-general Auto selector likewise considers all deliverables together and asks for
-high or above on substantive multi-part integration where available.
+individual edits are familiar. The selector shows the effective effort for each
+model. An explicit user effort wins. Otherwise, the saved actor setting is the
+floor. For reasoning work or when workload classification is absent, the
+first preferred effort and the light-tier minimum can raise that floor.
+Deep reasoning uses the second preferred effort when available. The higher
+level is for a specific challenge requiring sustained reasoning or a failed
+attempt on the same unresolved problem.
+For a full claim that skips Decision, use the claimant's workload
+classification. If a scope review rewrites the claim, discard its classification
+along with its original model and effort proposals. Claims can propose a higher
+effort. The resolved value is normalized for the chosen model and saved on the
+work reservation. Legacy continuations without a reserved effort reuse the
+original turn's recorded or queued effort when available for the same model and
+session, then fall back to Medium.
+
+The preferred effort applies to actor task reasoning. These are estimates at API
+list prices and benchmark runtimes. Each comparison uses the same model and
+suite at both effort levels.
+
+| Model | Preference | Benchmark evidence |
+| --- | --- | --- |
+| GPT‑6.2 Astra | High, Extra-high | AutomationBench pass rate rose from 43.8% at Medium to 47.9% at High and cost from $0.55 to $0.67 per task. Artificial Analysis scored High and Extra-high at 60 and 62, with $2.07 and $2.52 cost per task and 8.0 and 10.3 minutes. [AutomationBench](https://zapier.com/benchmarks/gpt6_2-astra-report), [Artificial Analysis](https://artificialanalysis.ai/embed/llm-performance-leaderboard) |
+| GPT‑6.2 Sol | Medium, High | On VulcanBench, Medium scored 88.94 at $0.33 and 4.4 minutes, while High scored 88.86 at $0.41 and 5.1 minutes. The broader Artificial Analysis suite scored Medium and High at 52 and 55, with $0.41 and $0.56 per task and 4.3 and 6.5 minutes. [VulcanBench](https://vulcanbench.com/benchmarks/swe-v4-gpt62-sol-v331.html), [Artificial Analysis](https://artificialanalysis.ai/embed/llm-performance-leaderboard) |
+| GPT‑6.1 Sol | High, Extra-high | VulcanBench completed 23 of 23 tasks at High versus 22 at Medium. Average cost dropped from $0.40 to $0.33 and time from 10.6 to 10.2 minutes. At Extra-high the code-quality score rose from 73.67 to 74.99, at $0.43 and 15.4 minutes. [VulcanBench](https://vulcanbench.com/benchmarks/swe-v4-gpt61-sol-v318.html) |
+| GPT‑6 Sol | Extra-high | VulcanBench completed 18 of 23 tasks at Extra-high versus 13 at Medium. Cost rose from $1.76 to $2.00 and time from 17.5 to 20.9 minutes. High cost $2.33 and took 23.8 minutes while completing 15 tasks. [VulcanBench](https://vulcanbench.com/benchmarks/swe-v4-gpt6-sol-v317.html) |
+| Claude Opus 5.5 | High, Extra-high | On Artificial Analysis, Medium, High and Extra-high scored 48, 52 and 58, cost $2.45, $3.46 and $6.05, and took 6.8, 9.4 and 16.1 minutes. On VulcanBench the combined score was close, 90.86 at Medium and 91.11 at High. [Artificial Analysis](https://artificialanalysis.ai/embed/llm-performance-leaderboard), [VulcanBench](https://vulcanbench.com/benchmarks/swe-v4-opus55-v315.html) |
+| Claude Fable 5.2 | High, Extra-high | On Artificial Analysis, High gained six points over Medium and tied Extra-high after rounding. On VulcanBench, High and Extra-high scored 92.76 and 93.25, cost $2.86 and $4.99, and took 7.8 and 14.2 minutes. Reserve the more costly Extra-high level for deep reasoning. [Artificial Analysis](https://artificialanalysis.ai/embed/llm-performance-leaderboard), [VulcanBench](https://vulcanbench.com/benchmarks/swe-v4-fable52-v330.html) |
+| Gemini 4 Neon | Medium, High | On VulcanBench in Antigravity, Medium and High both completed 23 of 23 tasks, at $0.92 and $1.19 and 5.9 and 6.4 minutes. On the broader Artificial Analysis suite, High gained five points over Medium, with cost increasing from $1.90 to $3.74 and time from 8.8 to 15.4 minutes. [VulcanBench](https://vulcanbench.com/benchmarks/swe-v4-gemini4-neon-v332.html), [Artificial Analysis](https://artificialanalysis.ai/embed/llm-performance-leaderboard) |
+| Gemini 4 Carbon | Existing actor setting | Medium and High scored 53.0% and 53.9% on AutomationBench. [AutomationBench](https://zapier.com/benchmarks/gemini-carbon-4-report) |
+| GPT‑6.1 Terra | Extra-high, Max | On VulcanBench, Max completed 23 of 23 tasks versus 16 at Extra-high. Cost rose from $0.24 to $0.36 and runtime from 4.9 to 6.9 minutes. [VulcanBench](https://vulcanbench.com/benchmarks/swe-v4-gpt61-terra-v329.html) |
+| Claude Sonnet 5.5 (Claude Code) | Extra-high | On VulcanBench, Max completed one more task than Extra-high (23 vs. 22 of 23), with cost rising from $3.38 to $5.52 and time from 21.6 to 38.0 minutes. Anthropic's FrontierCode results scored Max below Extra-high. [VulcanBench](https://vulcanbench.com/benchmarks/swe-v4-sonnet55-v323.html), [Anthropic](https://www.anthropic.com/claude-sonnet-5-5) |
+| GPT‑6 Luna | Extra-high | On VulcanBench, Medium completed 0 of 23 tasks and Extra-high completed 11. Max completed 12 and hit the timeout twice as often as Extra-high (4 vs. 2 runs). [VulcanBench](https://vulcanbench.com/benchmarks/swe-v4-gpt6-luna-v316.html) |
+| Claude Haiku 5.5 (Claude Code) | Extra-high | On VulcanBench, Extra-high and Max both completed 22 of 23 tasks. Extra-high averaged $0.84 and 19.0 minutes, versus $1.54 and 27.7 minutes at Max. [VulcanBench](https://vulcanbench.com/benchmarks/swe-v4-haiku55-v324.html) |
+| Gemini 4 Hydrogen | Extra-high | Artificial Analysis scored High and Extra-high at 51 and 54, at $1.87 and $3.16 per task. Extra-high is the highest supported effort in Antigravity. [Artificial Analysis](https://artificialanalysis.ai/embed/llm-performance-leaderboard) |
+
+Catalog entries without a preference use the existing actor setting and
+light-tier rule, including Gemini 3.8 Flash and Claude Sonnet 5.5 served by
+Antigravity, where this rule resolves to High when the actor setting is Medium.
+The model capability checks still apply at every effort.
+
+The same effort resolver covers new actor claims, reassignment, parallel
+assignments, handoffs, and hosted @mention children. A hosted @mention keeps
+the user's gear on the host turn and uses the ordinary reasoning default for
+children whose workload has not been classified. Retrying a saved assignment
+keeps its resolved effort.
+
+Composer Auto uses the same workload and effort rules for actor sessions and
+eligible Managed turns. The resolver uses the final model after any
+low-confidence upgrade. Custom Auto effort allowlists take precedence. Auto's
+in-turn upgrade guidance uses the same model preferences and retains its
+existing monotonic upgrade check.
+
+Managed mode shows the same mechanical, reasoning and deep reasoning levels
+for each eligible Codex or Claude native worker. The supervisor passes the
+selected effort when its native tool supports it. Antigravity native tools
+accept a model tier only. Its Threadex task sessions still use the shared
+resolver. Agent-started Concurrent workers can pass `workloadKind` and omit
+`modelReasoningEffort` to apply automatic effort. Managed-origin Concurrent
+workers with neither field use the ordinary reasoning default.
+
+The general Auto selector considers all deliverables together and asks for high
+or above on substantive multi-part integration where available.
 If any executing claim's configured model backends all fail, retain every SH response,
 mark the round routing failed and dispatch nobody. Never use the proposal as a
 fallback or silently select a different owner. Runtime delegation likewise saves

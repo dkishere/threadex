@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { Router } from "express";
 import type { ActorRoundtable, ActorRoundtableState, ActorRoundtableView, StartActorRoundtable } from "../actorRoundtables";
 import { actorRoundChatKey, actorRoundInGroupChat, type ActorRoom, type ActorRound } from "../domainActors";
-import { parseRoundtableActors, roundtableSynthesisMarkdown, type RoundtableActor, type RoundtableRound } from "../roundtable";
+import { modelProvider } from "../modelCatalog";
+import { parseRoundtableActors, roundtableConclusionPreview, withRoundtableConclusion, type RoundtableActor, type RoundtableRound } from "../roundtable";
 import type { SessionRecord } from "./sessionStore";
 
 type Rooms = { getRoom(workspaceId: string): Promise<ActorRoom>; change<T>(workspaceId: string, mutate: (room: ActorRoom) => T): Promise<T> };
@@ -16,7 +17,7 @@ type Sessions = {
 };
 /** Starts a round in an existing session through the ordinary round table host path. */
 type StartRound = (body: { sessionId: string; workspaceId: string; turnId: string; message: string; actors: RoundtableActor[];
-  modelPreferences?: { selectedModel: string; selectedEffort: string } }) => Promise<unknown>;
+  modelPreferences?: { selectedModel: string; selectedEffort: string }; hostFastMode?: boolean }) => Promise<unknown>;
 type StoredRoundtable = ActorRoundtable & { inputHash?: string };
 
 const TITLE_LIMIT = 48, PROMPT_LIMIT = 16_000, CONTEXT_LIMIT = 1500, CONCLUSION_LIMIT = 600;
@@ -24,12 +25,15 @@ const clip = (text: string, limit: number) => text.length > limit ? `${text.slic
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-function parseHostProfile(value: unknown): { model: string; effort: string } | null {
+function parseHostProfile(value: unknown): NonNullable<StartActorRoundtable["hostProfile"]> | null {
   if (value === undefined) return null;
-  const profile = value as { model?: unknown; effort?: unknown } | null;
+  const profile = value as { model?: unknown; effort?: unknown; fastMode?: unknown } | null;
   const valid = (text: unknown): text is string => typeof text === "string" && !!text.trim() && text.length <= 100;
   if (!profile || typeof profile !== "object" || !valid(profile.model) || !valid(profile.effort)) throw new Error("Invalid round table host model.");
-  return { model: profile.model.trim(), effort: profile.effort.trim() };
+  if (profile.fastMode !== undefined && typeof profile.fastMode !== "boolean") throw new Error("Invalid round table host Fast Mode.");
+  const model = profile.model.trim();
+  return { model, effort: profile.effort.trim(),
+    ...(profile.fastMode !== undefined && modelProvider(model) === "codex" ? { fastMode: profile.fastMode } : {}) };
 }
 
 export function actorRoundtableTitle(prompt: string, requested?: string) {
@@ -69,8 +73,10 @@ function view(link: StoredRoundtable, session: SessionRecord | null, rounds: Rou
   const latest = session ? rounds.at(-1) : undefined;
   const state: ActorRoundtableState = !latest ? "missing" : latest.status === "queued" ? "queued"
     : ["context", "actors", "host"].includes(latest.status) ? "running" : latest.status as ActorRoundtableState;
-  const finished = [...rounds].reverse().find(round => round.status === "done");
-  const text = finished ? (finished.synthesis ? roundtableSynthesisMarkdown(finished.synthesis, finished.answers.length) : finished.summary).trim() : "";
+  // A round settled before the parser accepted its host reply still reads as a conclusion, not raw JSON.
+  const settled = [...rounds].reverse().find(round => round.status === "done");
+  const finished = settled && withRoundtableConclusion(settled);
+  const text = finished ? roundtableConclusionPreview(finished).trim() : "";
   return { ...public_, state, rounds: session ? rounds.length : 0, conclusion: text ? clip(text, CONCLUSION_LIMIT) : null, error: latest?.error ?? null };
 }
 
@@ -126,7 +132,8 @@ export class ActorRoundtableService {
       await this.options.startRound({ sessionId: link.sessionId, workspaceId, turnId: link.turnId,
         message: actorRoundtableMessage(link.prompt, link.contextSummary), actors,
         // Without it the new session's defaults pick the host model.
-        ...(hostProfile ? { modelPreferences: { selectedModel: hostProfile.model, selectedEffort: hostProfile.effort } } : {}) });
+        ...(hostProfile ? { modelPreferences: { selectedModel: hostProfile.model, selectedEffort: hostProfile.effort } } : {}),
+        ...(hostProfile?.fastMode === undefined ? {} : { hostFastMode: hostProfile.fastMode }) });
     }
     return this.view(link);
   }

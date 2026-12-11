@@ -1,4 +1,5 @@
 import { INTENT_APPROVAL_METHOD } from "../intentApproval";
+import { USER_INPUT_METHOD } from "../userInputRequest";
 
 export const APPROVAL_EXPIRED_ERROR = "This approval request expired; nothing is waiting for an answer.";
 
@@ -21,6 +22,27 @@ export function isRunnerApprovalStale(approval: ExpirableApproval, now: number, 
 }
 
 export type ApprovalOwnerTurn = { sessionId: string; status: string } | null | undefined;
+
+type PendingRunnerInput = {
+  method: string;
+  sessionId: string;
+  turnId: string;
+  resolve?: (decision: unknown) => void;
+};
+
+export function removeResolvedRunnerInput(
+  pendingApprovals: Map<string, PendingRunnerInput>,
+  approvalId: string,
+  sessionId: string,
+  turnId: string
+) {
+  const approval = pendingApprovals.get(approvalId);
+  if (approval?.method !== USER_INPUT_METHOD || approval.sessionId !== sessionId || approval.turnId !== turnId) return;
+  pendingApprovals.delete(approvalId);
+  const waiter = approval.resolve;
+  approval.resolve = undefined;
+  waiter?.("cancel");
+}
 
 // A runner request belongs to its turn. Once that turn stops running (stopped,
 // finished, requeued or deleted), nothing can deliver an answer, even if an

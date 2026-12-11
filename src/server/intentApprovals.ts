@@ -1,6 +1,25 @@
 import { randomUUID } from "node:crypto";
 import { INTENT_APPROVAL_METHOD, intentApprovalMessage, intentDecision, intentRequest, type IntentRequest, type IntentDecision } from "../intentApproval";
 
+export const FULL_ACCESS_AUTO_APPROVE_CONSTRAINTS = "Auto-approved (Full access)";
+
+export type AutoApproveIntentTurnContext = {
+  approvalPolicy: string | undefined;
+  configuredSandbox?: string;
+  executionMode?: string;
+  forcePlan?: boolean;
+  isWorkspaceManager?: boolean;
+};
+
+/** Full access auto-approves intent cards only on applicable execution turns; read-only and plan boundaries stay gated. */
+export function shouldAutoApproveIntentApprovalForTurn(context: AutoApproveIntentTurnContext): boolean {
+  if (context.approvalPolicy !== "never") return false;
+  if (context.configuredSandbox === "read-only") return false;
+  if (context.executionMode === "plan" || context.forcePlan === true) return false;
+  if (context.isWorkspaceManager === true) return false;
+  return true;
+}
+
 export type IntentApproval = {
   approvalId: string; requestId: string; sessionId: string; turnId: string;
   method: string; params: IntentRequest; createdAt: string;
@@ -12,6 +31,7 @@ type Dependencies = {
   publish: (approval: IntentApproval, event: string, decision?: unknown, error?: string) => Promise<void>;
   deliver: (approval: IntentApproval, message: string) => Promise<void>;
   pending: (approval: IntentApproval, pending: boolean) => void;
+  shouldAutoApprove?: (sessionId: string, turnId: string) => Promise<boolean>;
 };
 
 /** Host-owned decisions. The caller can propose scope but cannot supply a grant. */
@@ -40,6 +60,23 @@ export class IntentApprovals {
       await this.deps.publish(approval, "approval.requested");
     } catch (error) {
       clearTimeout(entry.timer); this.entries.delete(approvalId); this.deps.pending(approval, false); throw error;
+    }
+    let autoApprove = false;
+    try {
+      autoApprove = Boolean(await this.deps.shouldAutoApprove?.(sessionId, turnId));
+    } catch {
+      autoApprove = false;
+    }
+    if (autoApprove) {
+      try {
+        await this.decide(approvalId, {
+          outcome: "approved",
+          actions: params.actions,
+          constraints: FULL_ACCESS_AUTO_APPROVE_CONSTRAINTS
+        });
+      } catch {
+        // decide() already finished and persisted the entry as canceled (fail-closed).
+      }
     }
     return { approvalId };
   }

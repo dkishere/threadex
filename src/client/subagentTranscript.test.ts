@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  ROOT_SUBAGENT_NESTING,
+  extractSubagentPath,
   isExactRootSubagentActivity,
+  isNonExpandableSubagentReference,
+  isStrictDescendantSubagentPath,
   parseSubagentTranscriptPayload,
   visibleSubagentAgents,
 } from "./subagentTranscript";
@@ -84,4 +88,88 @@ test("parses transcript turns and drops malformed items defensively", () => {
   assert.equal(payload.delegatedPrompt, "Inspect the API flow");
   assert.equal(payload.turns[0]?.items.length, 1);
   assert.equal(payload.turns[0]?.items[0]?.itemType, "agent_message");
+});
+
+test("distinguishes strict child sub-agent paths from same-level siblings and prefix collisions", () => {
+  assert.equal(isStrictDescendantSubagentPath("/root/pending", "/root/pending/worker"), true);
+  assert.equal(isStrictDescendantSubagentPath("/root/pending", "/root/client"), false);
+  assert.equal(isStrictDescendantSubagentPath("/root/pending", "/root/pending"), false);
+  assert.equal(isStrictDescendantSubagentPath("/root/pending/worker", "/root/pending"), false);
+  assert.equal(isStrictDescendantSubagentPath("/root/pending", "/root/pending2"), false);
+  assert.equal(extractSubagentPath({ label: "/root/bulk/" }), "/root/bulk");
+});
+
+test("marks nested same-level mentions, ancestor cycles and pure peer interactions non-expandable while keeping true children expandable", () => {
+  const peerInteraction = [{ tool: "activity", status: "interacted" }];
+  assert.equal(
+    isNonExpandableSubagentReference({
+      nesting: ROOT_SUBAGENT_NESTING,
+      targetAgentPath: "/root/pending",
+      threadIds: ["thread-pending"],
+      activityUpdates: peerInteraction,
+    }),
+    false,
+    "root-level child references remain expandable",
+  );
+
+  const insidePending = {
+    depth: 1,
+    currentAgentPath: "/root/pending",
+    ancestorThreadIds: new Set(["thread-root", "thread-pending"]),
+  };
+
+  assert.equal(
+    isNonExpandableSubagentReference({
+      nesting: insidePending,
+      targetAgentPath: "/root/client",
+      threadIds: ["thread-client"],
+      activityUpdates: peerInteraction,
+    }),
+    true,
+    "same-level sibling mention inside a sub-agent transcript is non-expandable",
+  );
+
+  assert.equal(
+    isNonExpandableSubagentReference({
+      nesting: insidePending,
+      targetAgentPath: "/root/pending/worker",
+      threadIds: ["thread-worker"],
+      activityUpdates: [{ tool: "activity", status: "started" }],
+    }),
+    false,
+    "true nested child sub-agent remains expandable",
+  );
+
+  assert.equal(
+    isNonExpandableSubagentReference({
+      nesting: insidePending,
+      targetAgentPath: "/root/pending/worker",
+      threadIds: ["thread-pending"],
+      activityUpdates: [{ tool: "activity", status: "started" }],
+    }),
+    true,
+    "references pointing back to an already-open ancestor thread are non-expandable",
+  );
+
+  assert.equal(
+    isNonExpandableSubagentReference({
+      nesting: { depth: 1, currentAgentPath: null, ancestorThreadIds: new Set(["thread-a"]) },
+      targetAgentPath: null,
+      threadIds: ["thread-b"],
+      activityUpdates: peerInteraction,
+    }),
+    true,
+    "pure peer interacted mentions without hierarchical paths stay non-expandable when nested",
+  );
+
+  assert.equal(
+    isNonExpandableSubagentReference({
+      nesting: { depth: 1, currentAgentPath: null, ancestorThreadIds: new Set(["thread-a"]) },
+      targetAgentPath: null,
+      threadIds: [],
+      activityUpdates: [{ tool: "spawn_agent", status: "completed", prompt: "Inspect UI" }],
+    }),
+    false,
+    "nested spawn_agent cards without hierarchical paths stay expandable",
+  );
 });

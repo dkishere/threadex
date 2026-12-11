@@ -1,7 +1,7 @@
 // @ts-nocheck
 import { sessionSnapshotUrl } from "./workspaceManagerHistory";
 import { DEFAULT_MODEL } from "../modelCatalog";
-import { savePendingSubmission, removePendingSubmission, beginSubmission, finishSubmission, isSubmissionSending, readPendingSubmissions, recordSubmissionError } from "./pendingSubmissions";
+import { savePendingSubmission, removePendingSubmission, beginSubmission, finishSubmission, isSubmissionSending, markSubmissionCheckingDelivery, readPendingSubmissions, recordSubmissionError } from "./pendingSubmissions";
 
 function preserveSubmission(ctx, entry) {
     try {
@@ -17,7 +17,7 @@ export function currentClientLayout() {
         : window.matchMedia("(width < 1080px)").matches ? "tablet" : "desktop";
 }
 
-export function showToast(ctx, message) {
+export function showToast(ctx, message, durationMs = 1800) {
     const { setToastMessage, toastTimerRef } = ctx;
         setToastMessage(message);
         if (toastTimerRef.current !== null) {
@@ -26,7 +26,7 @@ export function showToast(ctx, message) {
         toastTimerRef.current = window.setTimeout(() => {
             setToastMessage(null);
             toastTimerRef.current = null;
-        }, 1800);
+        }, durationMs);
     
 }
 
@@ -213,6 +213,30 @@ export async function stopCurrentTurn(ctx, turnId) {
     
 }
 
+export function hasSelectedTextWithin(element: Element | null) {
+    const selection = window.getSelection();
+    return Boolean(element && selection?.toString().trim() &&
+        element.contains(selection.anchorNode) && element.contains(selection.focusNode));
+}
+
+function responseQuoteSelectionContainer(element: Element | null) {
+    if (!element || element.closest("button, input, textarea, select, [contenteditable], .actor-room-messages")) return null;
+
+    const turnPreview = element.closest(".prompt-turn-card[data-turn-id] .prompt-turn-copy");
+    if (turnPreview) return turnPreview;
+
+    const plainText = element.closest(`
+        [data-session-annotation-text],
+        .message :is(.structured-comment-short, .plan-step-title, .todo-list li > span,
+                     .command-label, .command-full-command code, .command-output,
+                     .turn-issue-text, .turn-issue-solution)
+    `);
+    if (plainText) return plainText;
+
+    const markdown = element.closest(".markdown-content");
+    return markdown ? markdown.closest(".message") ?? markdown : null;
+}
+
 export function captureResponseQuoteSelection(ctx, event) {
     const { activeWorkspace, buildCodexReference, elementForSelectionNode, sessionId, setResponseQuotePopover, threadId } = ctx;
         // The document capture listener runs before the popover's mouseup handler.
@@ -228,11 +252,8 @@ export function captureResponseQuoteSelection(ctx, event) {
         const startElement = elementForSelectionNode(selection.anchorNode);
         const endElement = elementForSelectionNode(selection.focusNode);
         if (startElement?.closest(".response-quote-popover, .monaco-editor") || endElement?.closest(".response-quote-popover, .monaco-editor")) return;
-        const startMessage = startElement?.closest(".message") ?? startElement?.closest(".markdown-content");
-        const endMessage = endElement?.closest(".message") ?? endElement?.closest(".markdown-content");
-        const startsInResponseText = Boolean(startElement?.closest(".markdown-content"));
-        const endsInResponseText = Boolean(endElement?.closest(".markdown-content"));
-        if (!startMessage || startMessage !== endMessage || !startsInResponseText || !endsInResponseText) {
+        const selectedContent = responseQuoteSelectionContainer(startElement);
+        if (!selectedContent || selectedContent !== responseQuoteSelectionContainer(endElement)) {
             setResponseQuotePopover(null);
             return;
         }
@@ -255,8 +276,9 @@ export function captureResponseQuoteSelection(ctx, event) {
             setResponseQuotePopover(null);
             return;
         }
-        const sourceTurnId = startMessage.dataset.turnId;
-        const sourceTurnNumber = Number(startMessage.dataset.turnNumber);
+        const sourceTurn = selectedContent.closest(".message, .prompt-turn-card[data-turn-id]");
+        const sourceTurnId = sourceTurn?.getAttribute("data-turn-id");
+        const sourceTurnNumber = Number(sourceTurn?.getAttribute("data-turn-number"));
         setResponseQuotePopover({
             text,
             left: Math.min(window.innerWidth - Math.min(190, window.innerWidth / 2), Math.max(Math.min(190, window.innerWidth / 2), selectionRect.left + selectionRect.width / 2)),
@@ -308,18 +330,22 @@ export async function submit(ctx, event, modeOverride?: string) {
         const turnSkills = selectedSkills.filter((skill) => message.includes(`$${skill.name}`));
         const forcePlan = composerTodoPlanModeEnabled;
         const submissionMode = modeOverride ?? composerMode;
-        if (ctx.roundtableEnabled && submissionMode !== "steer") {
+        if (submissionMode === "steer") {
+            if (currentSessionIsRunning) await steerPrompt(message, attachments, true, turnSkills, forcePlan);
+            return;
+        }
+        if (ctx.roundtableEnabled) {
             await ctx.startRoundtable(message, attachments, turnSkills, forkNextPrompt && Boolean(sessionIdRef.current));
             return;
         }
-        if (ctx.concurrentSourceTurnId && submissionMode !== "steer") {
+        if (ctx.concurrentSourceTurnId) {
             await ctx.startConcurrent(message, attachments, turnSkills);
             return;
         }
-        if (executionMode === "loop" && !(currentSessionIsRunning && submissionMode === "steer")) {
+        if (executionMode === "loop") {
             setComposerExecutionMode("default");
         }
-        if (forkNextPrompt && submissionMode !== "steer" && sessionIdRef.current) {
+        if (forkNextPrompt && sessionIdRef.current) {
             setComposerForkNextPrompt(false);
             if (currentSessionIsRunning) {
                 await enqueuePrompt(message, "queue", executionMode, turnSkills, attachments, true, forcePlan);
@@ -330,15 +356,10 @@ export async function submit(ctx, event, modeOverride?: string) {
             return;
         }
         if (currentSessionIsRunning) {
-            if (submissionMode === "steer") {
-                await steerPrompt(message, attachments, true, turnSkills, forcePlan);
-            }
-            else {
-                await queuePrompt(message, executionMode, turnSkills, forcePlan);
-            }
+            await queuePrompt(message, executionMode, turnSkills, forcePlan, ctx.chatgptHarness);
             return;
         }
-        await startChatTurn(message, attachments, executionMode, turnSkills, false, forcePlan);
+        await startChatTurn(message, attachments, executionMode, turnSkills, false, forcePlan, true, undefined, undefined, ctx.chatgptHarness);
     
 }
 
@@ -357,6 +378,7 @@ export async function startChatTurn(ctx, message, turnAttachments, turnExecution
         const preferences = saved.settings.modelPreferences;
         ctx = { ...ctx,
             managedMode: saved.settings.managedMode === true,
+            chatgptHarness: saved.settings.chatgptHarness === "freehand" ? "freehand" : undefined,
             ...(preferences ? { currentModelPreferences: () => preferences, selectedModel: preferences.selectedModel } : {}),
             ...(saved.settings.approvalPolicy ? { approvalPolicy: saved.settings.approvalPolicy } : {})
         };
@@ -365,7 +387,7 @@ export async function startChatTurn(ctx, message, turnAttachments, turnExecution
         const workspaceId = currentWorkspaceId(activeWorkspaceIdRef, activeWorkspace);
         if (isSubmissionSending(sessionIdRef.current)) return false;
         stickToMessageBottomRef.current = true;
-        setStatus(contextForkRequest ? "Preparing child task handoff" : "Connecting to Codex");
+        setStatus(contextForkRequest ? "Preparing child task handoff" : ctx.chatgptHarness === "freehand" ? "Connecting to FreeHand" : "Connecting to Codex");
         const turnId = submissionId ?? crypto.randomUUID();
         const provisionalSessionId = sessionIdRef.current ?? `tx_${crypto.randomUUID()}`;
         const submittedModelPreferences = currentModelPreferences();
@@ -375,7 +397,7 @@ export async function startChatTurn(ctx, message, turnAttachments, turnExecution
             ...(saved ? { createdAt: saved.createdAt, lastError: saved.lastError } : {}),
             settings: { executionMode: turnExecutionMode, skills: turnSkills, contextFork: contextForkRequest,
                 forcePlan, managedMode: ctx.managedMode === true, grillOrigin, modelPreferences: submittedModelPreferences, approvalPolicy,
-                fastMode: submittedModelPreferences.fastMode === true }
+                fastMode: submittedModelPreferences.fastMode === true, chatgptHarness: ctx.chatgptHarness }
         };
         // Even restoring the selected session can make a network request.
         // Preserve the input before the first await, then rebind it if necessary.
@@ -465,6 +487,7 @@ export async function startChatTurn(ctx, message, turnAttachments, turnExecution
                     message,
                     clientLayout: currentClientLayout(),
                     managedMode: ctx.managedMode === true,
+                    chatgptHarness: ctx.chatgptHarness,
                     turnId,
                     grillOrigin,
                     model: selectedModel === AUTO_MODEL_VALUE ? DEFAULT_MODEL : selectedModel,
@@ -504,6 +527,8 @@ export async function startChatTurn(ctx, message, turnAttachments, turnExecution
         }
         catch (error) {
             recordSubmissionError(turnId, error instanceof Error ? error.message : String(error));
+            // Expose the saved prompt while replay checks whether the original request arrived.
+            markSubmissionCheckingDelivery(turnId);
             if (isLikelyBackendDisconnect(error)) {
                 noteBackendDisconnect();
             }
@@ -537,16 +562,18 @@ export async function startChatTurn(ctx, message, turnAttachments, turnExecution
     
 }
 
-export function queuePrompt(ctx, message, mode, skills, forcePlan) {
+export function queuePrompt(ctx, message, mode, skills, forcePlan, chatgptHarness?) {
     const { attachments, enqueuePrompt } = ctx;
-        return enqueuePrompt(message, "queue", mode, skills, attachments, false, forcePlan);
+        return enqueuePrompt(message, "queue", mode, skills, attachments, false, forcePlan, true, undefined, chatgptHarness);
     
 }
 
 export async function steerPrompt(ctx, message, steerAttachments, clearComposer, steerSkills, forcePlan) {
     const { addSteerMessage, clearComposerInputDraft, clearComposerSessionLinks, currentRunningTurnId, enqueuePrompt, executionMode, isInactiveSteerResponse, isLikelyBackendDisconnect, isSteering, noteBackendDisconnect, noteBackendRequestSucceeded, parseResponseAnnotations, refreshSelectedSessionSnapshot, sessionIdRef, setAttachments, setComposerForcePlanNextPrompt, setComposerInput, setComposerResponseQuote, setIsSteering, setResponseQuotePopover, setSelectedSkills, setSlashTrigger, setStatus, settleSteerMessage, showToast } = ctx;
-        const turnId = currentRunningTurnId;
+        const roundtable = ctx.roundtableSteerTarget;
+        const turnId = roundtable?.turnId ?? currentRunningTurnId;
         const targetSessionId = sessionIdRef.current;
+        const targetViewKey = ctx.viewKeyRef?.current;
         if (!turnId || !targetSessionId || isSteering || isSubmissionSending(targetSessionId)) {
             if (!isSteering) {
                 showToast("No active agent turn to steer.");
@@ -560,7 +587,7 @@ export async function steerPrompt(ctx, message, steerAttachments, clearComposer,
             attachments: steerAttachments, settings: { skills: steerSkills, forcePlan }
         })) return false;
         beginSubmission(submissionId, targetSessionId);
-        if (clearComposer) {
+        const clearDraft = () => {
             clearComposerInputDraft();
             setAttachments([]);
             setComposerResponseQuote(null);
@@ -568,12 +595,14 @@ export async function steerPrompt(ctx, message, steerAttachments, clearComposer,
             clearComposerSessionLinks();
             setSelectedSkills([]);
             setSlashTrigger(null);
-        }
+        };
+        if (clearComposer && !roundtable) clearDraft();
         setIsSteering(true);
-        setStatus("Steering agent");
+        setStatus(roundtable ? "Steering round table host" : "Steering agent");
         const steerCreatedAt = new Date().toISOString();
         // Show the steer at once; the runner can take seconds to accept it while the provider is busy.
-        addSteerMessage(targetSessionId, turnId, message, steerAttachments, steerCreatedAt, forcePlan, submissionId, true);
+        addSteerMessage(targetSessionId, turnId, message, steerAttachments, steerCreatedAt, forcePlan, submissionId, true,
+            roundtable?.hostGuidance ? "roundtable-host" : undefined);
         try {
             const response = await fetch("/api/runner/steer", {
                 method: "POST",
@@ -584,6 +613,7 @@ export async function steerPrompt(ctx, message, steerAttachments, clearComposer,
                     commandId: submissionId,
                     message,
                     clientLayout: currentClientLayout(),
+                    ...(roundtable?.hostGuidance ? { roundtableHostGuidance: true } : {}),
                     forcePlan,
                     skills: steerSkills.map(({ name, path }) => ({ name, path })),
                     attachments: steerAttachments
@@ -600,6 +630,7 @@ export async function steerPrompt(ctx, message, steerAttachments, clearComposer,
                 throw new Error(detail);
             }
             noteBackendRequestSucceeded();
+            if (clearComposer && roundtable && sessionIdRef.current === targetSessionId && ctx.viewKeyRef?.current === targetViewKey) clearDraft();
             const savedAttachments = Array.isArray(payload?.attachments) ? payload.attachments : steerAttachments;
             removePendingSubmission(submissionId);
             const commandId = typeof payload?.commandId === "string" ? payload.commandId : submissionId;
@@ -615,7 +646,7 @@ export async function steerPrompt(ctx, message, steerAttachments, clearComposer,
         }
         catch (error) {
             settleSteerMessage(targetSessionId, turnId, submissionId, null);
-            if (clearComposer) {
+            if (clearComposer && !roundtable) {
                 const restoredResponseAnnotations = parseResponseAnnotations(message);
                 setComposerInput((current) => current || restoredResponseAnnotations?.content || message);
                 setComposerResponseQuote((current) => current ?? restoredResponseAnnotations?.annotations ?? null);
@@ -638,7 +669,7 @@ export async function steerPrompt(ctx, message, steerAttachments, clearComposer,
     
 }
 
-export function addSteerMessage(ctx, sessionId, turnId, content, steerAttachments, createdAt = new Date().toISOString(), forcePlan = false, id = crypto.randomUUID(), pending = false) {
+export function addSteerMessage(ctx, sessionId, turnId, content, steerAttachments, createdAt = new Date().toISOString(), forcePlan = false, id = crypto.randomUUID(), pending = false, origin = undefined) {
     const { appendSteerSegment, sessionIdRef, setMessages } = ctx;
         if (sessionIdRef.current !== sessionId) {
             return;
@@ -652,9 +683,13 @@ export function addSteerMessage(ctx, sessionId, turnId, content, steerAttachment
             createdAt,
             attachments: steerAttachments,
             forcePlan,
+            ...(origin ? { origin } : {}),
             ...(pending ? { pending: true } : {})
         };
         setMessages((current) => {
+            if (current.some((message) => message.role === "user" && message.kind === "steer" && message.id === id)) {
+                return current;
+            }
             const withTimelineSteer = current.map((message) => message.role === "assistant" && message.turnId === turnId
                 ? { ...message, segments: appendSteerSegment(message.segments ?? [], steerMessage) }
                 : message);

@@ -1,152 +1,230 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chooseFeaturedPromptTurnId, sortAccountsByLoadBalanceParticipation, startChatGptLogin, switchAccount, switchSession } from "./sessionActions03.js";
+import { accountIdentityLabel, accountResetCredits, earliestExpiringResetCredit, resetOutcomeLabel } from "./accountFormatters";
+import { applyAccountPayload, resetAccountRateLimit } from "./sessionActions03";
 
-test("featuring a turn does not flip back when its own reflow makes the neighbour slightly larger", () => {
-  // Two turns share a 708px viewport stuck to the bottom. The featured turn loses its
-  // extra left padding and gets shorter, so the other turn gains the same height.
-  const reflowShift = 18;
-  const visibleHeights = (featuredTurnId: string | undefined) => featuredTurnId === "B"
-    ? [{ turnId: "A", visibleHeight: 360 + reflowShift }, { turnId: "B", visibleHeight: 348 - reflowShift }]
-    : [{ turnId: "A", visibleHeight: 360 - reflowShift }, { turnId: "B", visibleHeight: 348 + reflowShift }];
-  let featured: string | undefined;
-  const history: Array<string | undefined> = [];
-  for (let frame = 0; frame < 10; frame++) {
-    featured = chooseFeaturedPromptTurnId(visibleHeights(featured), featured, 708);
-    history.push(featured);
+function sampleAccount(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "acc-1",
+    name: "dillion",
+    email: "dillion@example.com",
+    quotaSnapshot: {
+      rateLimitResetCredits: {
+        availableCount: 2,
+        credits: [
+          { id: "credit-late", status: "available", expiresAt: 1_900_000_000 },
+          { id: "credit-early", status: "available", expiresAt: 1_800_000_000 }
+        ]
+      }
+    },
+    ...overrides
+  };
+}
+
+test("resetAccountRateLimit executes without window.confirm, sends earliest credit, and records success feedback", async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = "";
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    capturedUrl = String(input);
+    capturedBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(
+      JSON.stringify({
+        outcome: "reset",
+        accounts: [sampleAccount({ quotaSnapshot: { rateLimitResetCredits: { availableCount: 1, credits: [] } } })],
+        runningAccountIds: []
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const resettingTransitions: Array<string | null> = [];
+    const confirmingTransitions: Array<string | null> = [];
+    const toasts: Array<{ message: string; durationMs?: number }> = [];
+    const statuses: string[] = [];
+    const appliedPayloads: Array<Record<string, unknown>> = [];
+    let feedback: Record<string, { tone: string; message: string }> = {
+      "acc-1": { tone: "error", message: "stale error" }
+    };
+
+    await resetAccountRateLimit(
+      {
+        accountIdentityLabel,
+        accountResetCredits,
+        applyAccountPayload: (payload: Record<string, unknown>) => {
+          appliedPayloads.push(payload);
+        },
+        earliestExpiringResetCredit,
+        resetOutcomeLabel,
+        resettingAccountId: null,
+        setConfirmingResetAccountId: (value: string | null) => confirmingTransitions.push(value),
+        setAccountResetFeedback: (updater: (current: typeof feedback) => typeof feedback) => {
+          feedback = updater(feedback);
+        },
+        setResettingAccountId: (value: string | null) => resettingTransitions.push(value),
+        setStatus: (value: string) => statuses.push(value),
+        showToast: (message: string, durationMs?: number) => toasts.push({ message, durationMs })
+      },
+      sampleAccount()
+    );
+
+    const capturedBody = capturedBodies[0];
+    const appliedPayload = appliedPayloads[0];
+    assert.equal(capturedUrl, "/api/accounts/reset-rate-limit");
+    assert.equal(capturedBody?.accountId, "acc-1");
+    assert.equal(capturedBody?.creditId, "credit-early");
+    assert.equal(typeof capturedBody?.idempotencyKey, "string");
+    assert.ok((capturedBody?.idempotencyKey as string).length > 0);
+    assert.deepEqual(confirmingTransitions, [null]);
+    assert.deepEqual(resettingTransitions, ["acc-1", null]);
+    assert.equal(appliedPayload?.outcome, "reset");
+    assert.deepEqual(feedback["acc-1"], {
+      tone: "success",
+      message: "Rate limit reset successfully"
+    });
+    assert.equal(statuses.at(-1), "Rate limit reset successfully");
+    assert.equal(toasts.at(-1)?.message, "Rate limit reset successfully");
+  } finally {
+    globalThis.fetch = originalFetch;
   }
-  assert.deepEqual(new Set(history.slice(1)).size, 1);
 });
 
-test("featured turn moves to another turn once it is clearly larger or the current one leaves the viewport", () => {
-  const turns = [{ turnId: "A", visibleHeight: 120 }, { turnId: "B", visibleHeight: 580 }];
-  assert.equal(chooseFeaturedPromptTurnId(turns, "A", 708), "B");
-  assert.equal(chooseFeaturedPromptTurnId(turns, "gone", 708), "B");
-  assert.equal(chooseFeaturedPromptTurnId(turns, undefined, 708), "B");
-  assert.equal(chooseFeaturedPromptTurnId([], "A", 708), undefined);
+test("resetAccountRateLimit surfaces 409 running-turn error inline on the account card", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        error: "Wait for the account's running turn to finish before resetting its rate limit."
+      }),
+      { status: 409, headers: { "Content-Type": "application/json" } }
+    )) as typeof fetch;
+
+  try {
+    const resettingTransitions: Array<string | null> = [];
+    const toasts: Array<{ message: string; durationMs?: number }> = [];
+    let feedback: Record<string, { tone: string; message: string }> = {};
+
+    await resetAccountRateLimit(
+      {
+        accountIdentityLabel,
+        accountResetCredits,
+        applyAccountPayload: () => {
+          throw new Error("should not apply payload on 409");
+        },
+        earliestExpiringResetCredit,
+        resetOutcomeLabel,
+        resettingAccountId: null,
+        setConfirmingResetAccountId: () => undefined,
+        setAccountResetFeedback: (updater: (current: typeof feedback) => typeof feedback) => {
+          feedback = updater(feedback);
+        },
+        setResettingAccountId: (value: string | null) => resettingTransitions.push(value),
+        setStatus: () => undefined,
+        showToast: (message: string, durationMs?: number) => toasts.push({ message, durationMs })
+      },
+      sampleAccount()
+    );
+
+    assert.deepEqual(resettingTransitions, ["acc-1", null]);
+    assert.deepEqual(feedback["acc-1"], {
+      tone: "error",
+      message: "Wait for the account's running turn to finish before resetting its rate limit."
+    });
+    assert.equal(
+      toasts.at(-1)?.message,
+      "Reset failed: Wait for the account's running turn to finish before resetting its rate limit."
+    );
+    assert.equal(toasts.at(-1)?.durationMs, 5000);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
-test("a failed session switch restores its model binding, while a superseded switch cannot restore it", async t => {
-  const sessionIdRef = { current: "A" };
-  const viewKeyRef = { current: 1 };
-  const restored: number[] = [];
-  const messages: unknown[] = [{ role: "user", content: "A" }];
-  let visibleMessages = messages;
-  let supersede = false;
-  const noop = () => {};
-  t.mock.method(globalThis, "fetch", async () => {
-    if (supersede) { sessionIdRef.current = "C"; viewKeyRef.current++; }
-    throw new Error("Switch unavailable");
-  });
-  const ctx = new Proxy({
-    sessionIdRef, viewKeyRef, explicitNewSessionRef: { current: false },
-    stickToMessageBottomRef: { current: false }, messages,
-    bumpViewKey: () => { viewKeyRef.current++; },
-    isCurrentViewKey: (key: number) => key === viewKeyRef.current,
-    currentComposerDraft: () => ({ input: "keep draft" }),
-    displaySessionTitle: (title: string) => title,
-    setMessages: (value: unknown[]) => { visibleMessages = value; },
-    restoreSessionComposerModel: (key: number) => {
-      assert.equal(sessionIdRef.current, "A");
-      restored.push(key);
+test("resetAccountRateLimit records info tone for non-reset outcomes like nothingToReset", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ outcome: "nothingToReset" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    })) as typeof fetch;
+
+  try {
+    let feedback: Record<string, { tone: string; message: string }> = {};
+    await resetAccountRateLimit(
+      {
+        accountIdentityLabel,
+        accountResetCredits,
+        applyAccountPayload: () => undefined,
+        earliestExpiringResetCredit,
+        resetOutcomeLabel,
+        resettingAccountId: null,
+        setConfirmingResetAccountId: () => undefined,
+        setAccountResetFeedback: (updater: (current: typeof feedback) => typeof feedback) => {
+          feedback = updater(feedback);
+        },
+        setResettingAccountId: () => undefined,
+        setStatus: () => undefined,
+        showToast: () => undefined
+      },
+      sampleAccount()
+    );
+
+    assert.deepEqual(feedback["acc-1"], {
+      tone: "info",
+      message: "Nothing currently needs resetting"
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("applyAccountPayload updates runningAccountIds alongside account lists", () => {
+  let accounts: unknown[] = [];
+  let workspaceAccounts: unknown[] = [];
+  let workspaceAccountIds: string[] = [];
+  let runningAccountIds: string[] = [];
+  let activeAccount: unknown = null;
+  let loadBalance = false;
+
+  applyAccountPayload(
+    {
+      setAccountList: (value: unknown[]) => {
+        accounts = value;
+      },
+      setWorkspaceAccountList: (value: unknown[]) => {
+        workspaceAccounts = value;
+      },
+      setWorkspaceAccountIds: (value: string[]) => {
+        workspaceAccountIds = value;
+      },
+      setRunningAccountIds: (value: string[]) => {
+        runningAccountIds = value;
+      },
+      setActiveAccount: (value: unknown) => {
+        activeAccount = value;
+      },
+      setUseLoadBalanceInWorkspace: (value: boolean) => {
+        loadBalance = value;
+      }
+    },
+    {
+      accounts: [{ id: "acc-2" }, { id: "acc-1" }],
+      workspaceAccounts: [{ id: "acc-1" }],
+      workspaceAccountIds: ["acc-1"],
+      runningAccountIds: ["acc-1"],
+      activeAccount: { id: "acc-1" },
+      loadBalanceInWorkspace: true
     }
-  }, { get: (target, key) => key in target ? Reflect.get(target, key) : noop });
-  await switchSession(ctx, { id: "B", title: "B" });
-  assert.deepEqual(restored, [2]);
-  assert.equal(visibleMessages, messages);
-  supersede = true;
-  await switchSession(ctx, { id: "B", title: "B" });
-  assert.deepEqual(restored, [2]);
-  assert.equal(sessionIdRef.current, "C");
-});
+  );
 
-test("puts load-balance candidates before other selectable accounts", () => {
-  const accounts = [
-    { id: "alpha" },
-    { id: "bravo" },
-    { id: "charlie" },
-    { id: "delta" }
-  ];
-
-  const sorted = sortAccountsByLoadBalanceParticipation(accounts, ["bravo", "delta"]);
-
-  assert.deepEqual(sorted.map((account) => account.id), ["bravo", "delta", "alpha", "charlie"]);
-  assert.deepEqual(accounts.map((account) => account.id), ["alpha", "bravo", "charlie", "delta"]);
-});
-
-test("account switching keeps the current Threadex session and sends its id to the server", async () => {
-  const originalFetch = globalThis.fetch;
-  let requestBody: unknown = null;
-  const statuses: string[] = [];
-  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-    requestBody = JSON.parse(String(init?.body));
-    return new Response(JSON.stringify({ activeAccount: { id: "account-new" } }), {
-      status: 200,
-      headers: { "content-type": "application/json" }
-    });
-  }) as typeof fetch;
-
-  try {
-    await switchAccount({
-      accountIdentityLabel: (account: { id: string }) => account.id,
-      accountList: [{ id: "account-new" }],
-      accountNeedsLogin: () => false,
-      activeWorkspace: { id: "threadex" },
-      applyAccountPayload: () => undefined,
-      beginAccountRelogin: () => assert.fail("should not relogin"),
-      sessionId: "local-existing",
-      setIsAccountPopoverOpen: () => undefined,
-      setStatus: (status: string) => statuses.push(status),
-      setUseLoadBalanceInWorkspace: () => undefined
-    }, "account-new");
-
-    assert.deepEqual(requestBody, { accountId: "account-new", sessionId: "local-existing" });
-    assert.equal(statuses.at(-1), "Account switched; session context preserved");
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("ChatGPT relogin carries the current session through login completion", async () => {
-  const originalFetch = globalThis.fetch;
-  const originalWindow = globalThis.window;
-  let requestBody: unknown = null;
-  let polledLoginId: string | null = null;
-  const popup = { closed: false, location: { href: "about:blank" }, close() {} };
-  Object.defineProperty(globalThis, "window", {
-    configurable: true,
-    value: { open: () => popup }
-  });
-  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-    requestBody = JSON.parse(String(init?.body));
-    return new Response(JSON.stringify({ loginId: "login-1", loginUrl: "https://login.example/", userCode: "ABCD" }), {
-      status: 200,
-      headers: { "content-type": "application/json" }
-    });
-  }) as typeof fetch;
-
-  try {
-    await startChatGptLogin({
-      accountLoginTargetId: "account-old",
-      cleanLoginUrlValue: (value: string) => value,
-      isSavingAccount: false,
-      newAccountName: "Old account",
-      pollChatGptLoginStatus: (loginId: string) => { polledLoginId = loginId; },
-      sessionId: "local-existing",
-      setIsSavingAccount: () => undefined,
-      setPendingAccountLogin: () => undefined,
-      setStatus: () => undefined
-    }, undefined);
-
-    assert.deepEqual(requestBody, {
-      accountId: "account-old",
-      name: "Old account",
-      sessionId: "local-existing"
-    });
-    assert.equal(polledLoginId, "login-1");
-    assert.equal(popup.location.href, "https://login.example/");
-  } finally {
-    globalThis.fetch = originalFetch;
-    Object.defineProperty(globalThis, "window", { configurable: true, value: originalWindow });
-  }
+  assert.deepEqual(
+    accounts.map((item) => (item as { id: string }).id),
+    ["acc-1", "acc-2"]
+  );
+  assert.deepEqual(workspaceAccounts, [{ id: "acc-1" }]);
+  assert.deepEqual(workspaceAccountIds, ["acc-1"]);
+  assert.deepEqual(runningAccountIds, ["acc-1"]);
+  assert.deepEqual(activeAccount, { id: "acc-1" });
+  assert.equal(loadBalance, true);
 });

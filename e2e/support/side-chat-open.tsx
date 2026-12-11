@@ -4,6 +4,7 @@ import { SideChatPanel } from "../../src/client/SideChatPanel";
 import type { ResponseAnnotation } from "../../src/client/responseAnnotations";
 import "../../src/client/styles/app-01.css";
 import "../../src/client/styles/app-04.css";
+import "../../src/client/styles/app-10.css";
 import "../../src/client/styles/app-11.css";
 
 // Mirrors ThreadexShell: the side chat stays mounted and is merely hidden while another session tab is shown.

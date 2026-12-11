@@ -18,6 +18,8 @@ export type BrowserBridgeContext = {
   capturedAt?: string;
   tabId: number;
   url: string;
+  frameId?: number;
+  tabUrl?: string;
   title?: string;
   selector?: string | null;
   element?: BrowserBridgeContextElement;
@@ -49,7 +51,7 @@ export function parseBrowserBridgeContext(value: string): BrowserBridgeContext |
   const record = candidate as Record<string, unknown>;
   if (record.kind !== "browser-bridge-context") return null;
   if (!Number.isInteger(record.tabId) || (record.tabId as number) < 0) return null;
-  if (typeof record.url !== "string" || !isHttpUrl(record.url)) return null;
+  if (typeof record.url !== "string" || !isValidBrowserContextUrl(record)) return null;
   if (!hasSnapshotReference(record)) return null;
 
   return candidate as BrowserBridgeContext;
@@ -72,15 +74,38 @@ export function browserBridgeContextTitle(context: BrowserBridgeContext) {
   const title = typeof context.title === "string" ? context.title.trim() : "";
   if (title) return title;
   try {
-    return new URL(context.url).host;
+    const host = new URL(context.url).host;
+    if (host) return host;
   } catch {
-    return context.url;
+    // Fall through to tabUrl or raw url below.
   }
+  if (typeof context.tabUrl === "string") {
+    try {
+      const tabHost = new URL(context.tabUrl).host;
+      if (tabHost) return tabHost;
+    } catch {
+      // Fall through to raw url below.
+    }
+  }
+  return context.url;
 }
 
 export function browserBridgeContextDetail(context: BrowserBridgeContext) {
   const selector = typeof context.selector === "string" ? context.selector.trim() : "";
   return selector ? `Tab ${context.tabId} · ${selector}` : `Tab ${context.tabId}`;
+}
+
+function isValidBrowserContextUrl(record: Record<string, unknown>) {
+  if (typeof record.url !== "string") return false;
+  if (isHttpUrl(record.url)) return true;
+  const hasSubframeId = Number.isInteger(record.frameId) && (record.frameId as number) > 0;
+  return hasSubframeId && typeof record.tabUrl === "string" && isHttpUrl(record.tabUrl) && isEmbeddedFrameUrl(record.url);
+}
+
+function isEmbeddedFrameUrl(value: string) {
+  if (/^about:(?:srcdoc|blank)(?:[?#].*)?$/.test(value)) return true;
+  if (value.startsWith("blob:")) return isHttpUrl(value.slice("blob:".length));
+  return false;
 }
 
 function isHttpUrl(value: string) {

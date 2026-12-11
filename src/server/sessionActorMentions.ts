@@ -1,9 +1,9 @@
 import { resolve } from "node:path";
 import { actorInProjectChat, type ActorRoom, type ActorRound, type ActorTaskBinding, type DomainActor, type SubmitActorRequest } from "../domainActors";
-import { actorSessionWork, SESSION_MENTION_HOST_ALLOCATION } from "./actorNativeAgents";
+import { actorNativeHostUnsupported, actorSessionWork, SESSION_MENTION_HOST_ALLOCATION } from "./actorNativeAgents";
 import type { CodexProject } from "./codexProjects";
 import { actorExecutionModels } from "./domainActorModelSelection";
-import { actorAllowedModels, MODEL_OPTIONS, normalizeModelEffort, normalizeModelId } from "../modelCatalog";
+import { actorAllowedModels, MODEL_OPTIONS, modelProvider, normalizeModelEffort, normalizeModelId } from "../modelCatalog";
 
 /** Composer @mentions of workers in an ordinary session. See docs/session-actor-mentions.md. */
 export const SESSION_MENTION_LIMIT = 8;
@@ -82,6 +82,10 @@ export function sessionMentionRequest(scope: SessionMentionScope, body: unknown)
   const missing = (ids as string[]).filter(id => !actors.some(actor => actor.id === id));
   if (missing.length) throw new SessionMentionError(400, "mention_actor_not_found", `Unknown worker: ${missing.join(", ")}.`, missing);
   const name = (id: string) => actors.find(actor => actor.id === id)!.name;
+  const unsupportedHost = scope.host ? actorNativeHostUnsupported(modelProvider(scope.model)) : null;
+  if (unsupportedHost) {
+    throw new SessionMentionError(400, "mention_invalid", `${unsupportedHost} does not support @mentioning other actors as native sub-agents inside an actor task session yet. Mention them from Group Chat, an ordinary session, or ask this actor to hand off with mode "session".`);
+  }
   if (scope.host && (ids as string[]).includes(scope.host.actorId)) throw new SessionMentionError(400, "mention_invalid", `${name(scope.host.actorId)} already runs this session; @mention other workers to run as its sub-agents.`, [scope.host.actorId]);
   const foreign = (ids as string[]).filter(id => !actorInProjectChat(actors, id, scope.project.id));
   if (foreign.length) throw new SessionMentionError(400, "mention_actor_wrong_project", `${foreign.map(name).join(", ")} ${foreign.length > 1 ? "do" : "does"} not belong to project ${scope.project.name}.`, foreign);

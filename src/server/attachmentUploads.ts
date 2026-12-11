@@ -24,13 +24,13 @@ export function saveUploadedAttachments(
   uploadDir: string,
   turnId: string,
   attachments: UploadedAttachment[] | undefined,
-  options: { preserveSource?: boolean } = {}
+  options: { preserveSource?: boolean; destinationRoot?: string } = {}
 ): SavedAttachment[] {
   if (!Array.isArray(attachments) || attachments.length === 0) {
     return [];
   }
 
-  const targetDir = resolve(uploadDir, safePathSegment(turnId));
+  const targetDir = resolve(options.destinationRoot ?? uploadDir, safePathSegment(turnId));
   mkdirSync(targetDir, { recursive: true });
 
   const saved = attachments.map((attachment, index) => {

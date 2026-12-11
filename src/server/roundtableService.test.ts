@@ -40,11 +40,13 @@ test("only a signed-in user's own round table prompt is marked as the user's, ne
   const service = new RoundtableService({ store, summarizerModel: () => DEFAULT_MODEL, run: async () => response("Position") });
   await store.recordSessionTurn({ id: "busy", sessionId: "host", userInput: "Working", agentResponse: "", tokenIn: 0, tokenOut: 0, status: "running" });
   try {
-    await service.create("host", { turnId: "rt_user", message: "Merge these actors?", actors }, { fromUser: true });
-    await service.create("host", { turnId: "rt_forged", message: "Merge these actors?", actors, fromUser: true });
+    await service.create("host", { turnId: "rt_user", message: "Merge these actors?", actors }, { fromUser: true, hostFastMode: true });
+    await service.create("host", { turnId: "rt_forged", message: "Merge these actors?", actors, fromUser: true, hostFastMode: true });
     const metadata = async (id: string) => (await store.getSessionTurn(id))?.requestMetadata;
     assert.deepEqual(await metadata("rt_user"), { roundtable: true, fromUser: true });
     assert.deepEqual(await metadata("rt_forged"), { roundtable: true }, "a request body cannot claim the user's authorship");
+    assert.equal((await store.getRoundtableRound("rt_user"))?.hostFastMode, true);
+    assert.equal((await store.getRoundtableRound("rt_forged"))?.hostFastMode, undefined);
   } finally { service.stopAll(); await store.close(); }
 });
 
@@ -104,6 +106,39 @@ for (const completedCount of [0, 1, 2]) test(`skip thinking actors settles with 
       assert.doesNotMatch(roundtableHostInstructions(round), new RegExp(cast[2].name));
     }
   } finally { service.stopAll(); await service.idle("rt_skip"); await store.close(); }
+});
+
+test("round table Steer is delivered once to the host of the same round", async () => {
+  const store = await fixture();
+  const started: RoundtableInference[] = [];
+  const service = new RoundtableService({ store, summarizerModel: () => DEFAULT_MODEL, run: async input => {
+    if (started.push(input) === 1) return response("An actor's evidence");
+    await new Promise<void>(resolve => input.signal.addEventListener("abort", () => resolve(), { once: true }));
+    return response("Skipped actor's evidence");
+  } });
+  const steer = { sessionId: "host", turnId: "rt_steer", commandId: randomUUID(), message: "Focus on rollout cost." };
+  try {
+    await service.create(steer.sessionId, { turnId: steer.turnId, message: "Discuss migration", actors });
+    await until(async () => started.length === 2 && (await store.getRoundtableRound(steer.turnId))?.answers[0].status === "done");
+    assert.equal(await store.recordRoundtableHostSteer({ ...steer, sessionId: "another-session" }), false);
+    assert.equal(await store.recordRoundtableHostSteer({ ...steer, turnId: "rt_other" }), false);
+    assert.equal(await store.recordRoundtableHostSteer(steer), true);
+    assert.equal(await store.recordRoundtableHostSteer(steer), true);
+    assert.equal(await store.recordRoundtableHostSteer({ ...steer, message: "Conflicting retry" }), false);
+    await service.skip(steer.sessionId, steer.turnId, actors[1].id);
+    await service.idle(steer.turnId);
+    const round = (await store.getRoundtableRound(steer.turnId))!;
+    assert.equal(round.status, "host");
+    assert.equal(round.answers.filter(answer => answer.status === "done").length, 1);
+    assert.equal((await store.getSessionTurn(steer.turnId))?.status, "todo");
+    assert.equal(await store.recordRoundtableHostSteer({ ...steer, commandId: randomUUID() }), false);
+    const followUps = await store.listRoundtableHostSteers(steer.sessionId, steer.turnId);
+    assert.deepEqual(followUps.map(followUp => followUp.content), [steer.message]);
+    const prompt = roundtableHostPrompt(round, followUps.map(followUp => followUp.content));
+    assert.ok(prompt.includes(JSON.stringify({ userFollowUps: [steer.message] })));
+    assert.ok(started.every(input => !input.prompt.includes(steer.message)));
+    assert.deepEqual((await store.listSessionTurns(steer.sessionId)).map(turn => turn.id), [steer.turnId]);
+  } finally { service.stopAll(); await service.idle(steer.turnId); await store.close(); }
 });
 
 test("skip failed actor returns the saved answer without rerunning actors", async () => {
@@ -438,7 +473,7 @@ test("host JSON becomes a validated synthesis with derived consensus and disagre
     await store.updateSessionTurn({ id: "rt_synthesis", status: "done", runnerExitCode: 0, tokenIn: 0, tokenOut: 0,
       agentResponse: "```json\n" + JSON.stringify({ issues: [{ topic: "Direction", positions: [{ view: "Wait for data", actors: [a, b] }] }], scope, openQuestions }) + "\n```" });
     const round = (await store.getRoundtableRound("rt_synthesis"))!;
-    assert.ok(round.synthesis && round.synthesis.template !== "summary");
+    assert.ok(round.synthesis && round.synthesis.template === undefined);
     assert.equal(round.synthesis.issues[0].topic, "Direction");
     assert.deepEqual(round.synthesis.scope, scope);
     assert.deepEqual(round.synthesis.openQuestions, openQuestions);
@@ -458,7 +493,7 @@ test("host JSON becomes a validated synthesis with derived consensus and disagre
   } finally { service.stopAll(); await service.idle("rt_synthesis"); await store.close(); }
 });
 
-test("the host classifies a review into summary, persists readable output and continues by collecting evidence", async () => {
+test("a saved legacy review summary persists readable output and continues by collecting evidence", async () => {
   const store = await fixture();
   const calls: RoundtableInference[] = [];
   const service = new RoundtableService({ store, summarizerModel: () => DEFAULT_MODEL, run: async input => {
@@ -501,6 +536,45 @@ test("the host classifies a review into summary, persists readable output and co
     assert.equal(fallback.summary, malformed, "invalid host output is preserved verbatim");
     assert.equal((await store.getSessionTurn(fallback.turnId))?.agentResponse, malformed);
   } finally { service.stopAll(); await service.idle("rt_review"); await service.idle("rt_review_next"); await store.close(); }
+});
+
+test("default round table reviews give every actor the skill and settle an attributed host report", async () => {
+  const report = JSON.parse(readFileSync(new URL("../../skills/threadex-code-review/example.json", import.meta.url), "utf8"));
+  const actorReport = ["```json", JSON.stringify(report), "```"].join("\n");
+  const store = await fixture();
+  const calls: RoundtableInference[] = [];
+  const service = new RoundtableService({ store, summarizerModel: () => DEFAULT_MODEL, run: async input => {
+    calls.push(input);
+    return response(actorReport);
+  } });
+  try {
+    const created = await service.create("host", { turnId: "rt_attributed", message: "Code review", actors });
+    await until(async () => (await store.getRoundtableRound(created.turnId))?.status === "host");
+    await service.idle(created.turnId);
+    const ready = (await store.getRoundtableRound(created.turnId))!;
+    assert.equal(calls.length, actors.length);
+    for (const call of calls) {
+      assert.match(call.systemPrompt, /threadex-code-review by default/);
+      assert.match(call.systemPrompt, /explicitly requested review skill, method or format takes precedence/);
+      assert.match(call.systemPrompt, /Rate the consequence/, "context-only actors get the rubric inline");
+      assert.match(call.systemPrompt, /"schemaVersion": "threadex-review.v1"/);
+      assert.doesNotMatch(call.prompt, /threadex-review.v1/, "no current-round peer review is visible");
+    }
+    const host = roundtableHostPrompt(ready);
+    assert.match(host, /"template":"review"/);
+    assert.match(host, /exactly one issue per merged finding/);
+    assert.match(host, /Rate the consequence/, "the no-tools host gets the original rubric");
+    const topic = report.findings[0].id;
+    const output = { taskType: "code_review", template: "review", report, issues: [{ topic,
+      positions: [{ view: "The draft is lost", actors: actors.map(actor => actor.name) }] }] };
+    await store.claimPendingSessionTurn(created.turnId, "host");
+    await store.updateSessionTurn({ id: created.turnId, status: "done", runnerExitCode: 0, tokenIn: 0, tokenOut: 0,
+      agentResponse: JSON.stringify(output) });
+    const done = (await store.getRoundtableRound(created.turnId))!;
+    assert.deepEqual(done.synthesis, output);
+    assert.match(done.summary, /Consensus/);
+    assert.equal((await store.getSessionTurn(created.turnId))?.agentResponse, done.summary);
+  } finally { service.stopAll(); await service.idle("rt_attributed"); await store.close(); }
 });
 
 test("minor differences stay within consensus and reject invalid detail attribution", () => {
@@ -557,6 +631,7 @@ test("actors get tools and the host session link; context cites turn links; peer
     assert.equal(context.actorTools, undefined, "the context summariser has no tools");
     assert.match(context.prompt, /threadex:\/\/default\/host\/earlier/);
     assert.ok(actorCalls.every(call => call.actorTools?.session.id === "host" && call.actorTools.serverUrl === "http://127.0.0.1:1"));
+    assert.ok(actorCalls.every(call => call.systemPrompt.includes("skills/threadex-code-review/SKILL.md") && call.systemPrompt.includes("example.json")));
     assert.equal(JSON.parse(actorCalls[0].prompt).hostSession.link, "threadex://default/host");
     const inspected = await store.inspectSession({ sessionId: "host", turnId: "rt_tools" });
     assert.deepEqual(inspected?.turns[0].roundtable?.answers.map(answer => answer.text), ["", ""], "a finished actor's answer is hidden while peers run");

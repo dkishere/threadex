@@ -1,9 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { INTENT_APPROVAL_METHOD } from "../intentApproval";
-import { isApprovalTurnInactive, isRunnerApprovalStale, markExpiredApprovalItems } from "./approvalExpiry";
+import { USER_INPUT_METHOD } from "../userInputRequest";
+import { isApprovalTurnInactive, isRunnerApprovalStale, markExpiredApprovalItems, removeResolvedRunnerInput } from "./approvalExpiry";
 
 const command = "item/commandExecution/requestApproval";
+
+test("a resolved input leaves only other pending requests and releases its waiter once", () => {
+  const decisions: unknown[] = [];
+  const question = { method: USER_INPUT_METHOD, turnId: "turn", sessionId: "session" };
+  const abortedQuestion = { ...question, resolve: (decision: unknown) => { decisions.push(decision); } };
+  const pending = new Map([
+    ["aborted", abortedQuestion],
+    ["other-question", question],
+    ["command", { ...question, method: command }]
+  ]);
+
+  removeResolvedRunnerInput(pending, "aborted", "session", "other-turn");
+  removeResolvedRunnerInput(pending, "aborted", "other-session", "turn");
+  assert.equal(pending.size, 3);
+  removeResolvedRunnerInput(pending, "aborted", "session", "turn");
+  removeResolvedRunnerInput(pending, "aborted", "session", "turn");
+  assert.deepEqual([...pending.keys()], ["other-question", "command"]);
+  assert.deepEqual(decisions, ["cancel"]);
+});
 
 test("runner approvals expire once re-registration stops and no runner is waiting", () => {
   const now = 1_000_000;

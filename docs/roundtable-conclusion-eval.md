@@ -12,6 +12,12 @@ and the verification scope starts collapsed. Both fields only shape the display:
 an unusable title or kind falls back to the legacy layout, and items without a
 title render their full text as before.
 
+Default code reviews use the installed `threadex-code-review` skill. Each actor
+reviews the change independently. The host returns the merged report and one
+attributed issue per finding ID. The viewer derives consensus, disagreement
+and partial agreement from the recorded positions of completed reviewers.
+Earlier code review summaries still open with their saved layout.
+
 The host uses at least medium effort for new rounds, retaining higher selected
 efforts. This is a synthesis budget choice, not evidence that low effort caused
 the original error. It can increase latency and token use. Actor and general

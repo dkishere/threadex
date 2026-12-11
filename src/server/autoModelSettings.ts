@@ -1,10 +1,14 @@
-import { MODEL_CATALOG, supportsAutoLowEffort } from "../modelCatalog";
+import { AUTO_MODEL_ORDER, supportsAutoLowEffort } from "../modelCatalog";
 import { Router } from "express";
 import { mkdirSync, readFileSync, renameSync, writeFileSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
-import { AUTO_MODEL_CHOICES, isAutoEffort, type AutoCustomRules, type AutoModel } from "../autoModelCatalog";
-import { DECISION_BACKENDS, DEFAULT_DECISION_POLICIES, validDecisionPolicies, type ConfiguredDecisionBackend, type DecisionPolicies } from "../decisionSettings";
+import { isAutoEffort, normalizeAutoModel, type AutoCustomRules, type AutoModel } from "../autoModelCatalog";
+import { DECISION_BACKENDS, DEFAULT_DECISION_POLICIES, normalizeStoredDecisionPolicies, validDecisionPolicies, type ConfiguredDecisionBackend, type DecisionPolicies } from "../decisionSettings";
+
+function storedAutoRule<T>(rules: Record<string, T>, model: AutoModel): T | undefined {
+  return rules[model] ?? Object.entries(rules).find(([savedModel]) => normalizeAutoModel(savedModel) === model)?.[1];
+}
 
 /** Global server credential, never returned to clients or included in turn metadata. */
 export class AutoModelSettings {
@@ -41,7 +45,9 @@ export class AutoModelSettings {
     try { return readFileSync(`${this.path}.${id}`, "utf8").trim() || undefined; }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("Unable to read Decision settings.");
-      return process.env.OPENAI_API_KEY?.trim() || undefined;
+      if (id === "google") return process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || undefined;
+      if (id === "openai") return process.env.OPENAI_API_KEY?.trim() || undefined;
+      return undefined;
     }
   }
 
@@ -54,8 +60,9 @@ export class AutoModelSettings {
   policies(): DecisionPolicies {
     try {
       const value: unknown = JSON.parse(readFileSync(`${this.path}.decision-policies.json`, "utf8"));
-      if (!validDecisionPolicies(value)) throw new Error("Invalid Decision settings.");
-      return value;
+      const normalized = normalizeStoredDecisionPolicies(value);
+      if (!normalized) throw new Error("Invalid Decision settings.");
+      return normalized;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error("Unable to read Decision settings.");
       return structuredClone(DEFAULT_DECISION_POLICIES);
@@ -83,10 +90,8 @@ export class AutoModelSettings {
       if (!savedRules || typeof savedRules !== "object" || Array.isArray(savedRules)) {
         return { customRulesEnabled: false, customRules };
       }
-      for (const model of Object.keys(AUTO_MODEL_CHOICES) as AutoModel[]) {
-        const saved = savedRules as Record<string, unknown>;
-        const aliases = Object.values(MODEL_CATALOG).find(entry => entry.id === model)?.aliases ?? [];
-        const rule = saved[model] ?? aliases.map(alias => saved[alias]).find(value => value !== undefined);
+      for (const model of AUTO_MODEL_ORDER) {
+        const rule = storedAutoRule(savedRules as Record<string, unknown>, model);
         if (!rule || typeof rule !== "object" || Array.isArray(rule)) continue;
         const record = rule as Record<string, unknown>;
         const efforts = Array.isArray(record.efforts) ? record.efforts.filter(isAutoEffort) : isAutoEffort(record.effort) ? [record.effort] : [];
@@ -103,8 +108,8 @@ export class AutoModelSettings {
 
   saveCustomRules(customRulesEnabled: boolean, rules: AutoCustomRules) {
     const customRules: AutoCustomRules = {};
-    for (const model of Object.keys(AUTO_MODEL_CHOICES) as AutoModel[]) {
-      const rule = rules[model];
+    for (const model of AUTO_MODEL_ORDER) {
+      const rule = storedAutoRule(rules, model);
       if (rule) customRules[model] = { ...rule, condition: rule.condition.trim() };
     }
     this.writePrivateSetting(this.customRulesPath(), JSON.stringify({ customRulesEnabled, customRules }, null, 2));
@@ -167,10 +172,12 @@ export function createAutoModelSettingsRouter(settings: AutoModelSettings) {
         res.status(400).json({ error: "Custom rules must include an enabled flag and rule object." });
         return;
       }
-      const allowedModels = new Set(Object.keys(AUTO_MODEL_CHOICES));
       const entries = Object.entries(customRules as Record<string, unknown>);
-      const invalid = entries.some(([model, value]) => {
-        if (!allowedModels.has(model) || !value || typeof value !== "object" || Array.isArray(value)) return true;
+      const modelTiers = new Set<AutoModel>();
+      const invalid = entries.some(([requestedModel, value]) => {
+        const model = normalizeAutoModel(requestedModel);
+        if (!model || modelTiers.has(model) || !value || typeof value !== "object" || Array.isArray(value)) return true;
+        modelTiers.add(model);
         const rule = value as Record<string, unknown>;
         return typeof rule.enabled !== "boolean" || !Array.isArray(rule.efforts) || !rule.efforts.length
           || rule.efforts.some(effort => !isAutoEffort(effort) || (!supportsAutoLowEffort(model) && ["low", "medium"].includes(effort)))

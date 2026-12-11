@@ -88,9 +88,11 @@ export function codexQuotaRetryAt(quota: Record<string, unknown> | null, nowMs =
   return null;
 }
 
+import type { ModelProvider } from "../modelCatalog";
+
 /** Which rate-limited pending turns a manual reset or account switch releases. */
 export type LimitWaitScope = {
-  provider?: "codex" | "claude";
+  provider?: ModelProvider;
   accountId?: string;
   workspaceId?: string;
   sessionId?: string;
@@ -102,7 +104,7 @@ export type LimitWaitScope = {
  * matches nothing, so a missing filter cannot release every waiting turn.
  */
 export function pendingInLimitWaitScope(
-  turn: { provider: "codex" | "claude"; workspaceId: string; sessionId: string; accountIds: string[] },
+  turn: { provider: ModelProvider; workspaceId: string; sessionId: string; accountIds: string[] },
   scope: LimitWaitScope
 ) {
   if (!scope.provider && !scope.accountId && !scope.workspaceId && !scope.sessionId) return false;
@@ -123,9 +125,29 @@ export function isClaudePendingTurn(
   isClaudeModel: (model: string | null | undefined) => boolean
 ) {
   if (turn.provider === "claude") return true;
-  if (turn.provider === "codex") return false;
+  if (turn.provider === "codex" || turn.provider === "agy" || turn.provider === "kiro") return false;
   const requestedModel = turn.requestMetadata?.model;
   return isClaudeModel(turn.model) || (typeof requestedModel === "string" && isClaudeModel(requestedModel));
+}
+
+export function isAgyPendingTurn(
+  turn: { provider?: string | null; model?: string | null; requestMetadata?: Record<string, unknown> | null },
+  isAgyModel: (model: string | null | undefined) => boolean
+) {
+  if (turn.provider === "agy") return true;
+  if (turn.provider === "codex" || turn.provider === "claude" || turn.provider === "kiro") return false;
+  const requestedModel = turn.requestMetadata?.model;
+  return isAgyModel(turn.model) || (typeof requestedModel === "string" && isAgyModel(requestedModel));
+}
+
+export function isKiroPendingTurn(
+  turn: { provider?: string | null; model?: string | null; requestMetadata?: Record<string, unknown> | null },
+  isKiroModel: (model: string | null | undefined) => boolean
+) {
+  if (turn.provider === "kiro") return true;
+  if (turn.provider === "codex" || turn.provider === "claude" || turn.provider === "agy") return false;
+  const requestedModel = turn.requestMetadata?.model;
+  return isKiroModel(turn.model) || (typeof requestedModel === "string" && isKiroModel(requestedModel));
 }
 
 function finiteNumber(value: unknown) {

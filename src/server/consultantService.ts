@@ -7,9 +7,10 @@ import { DiscussionJobs, readJobJson, type DiscussionJob } from "./discussionJob
 import type { SessionStore } from "./sessionStore";
 import { runRoundtableInference, type RoundtableInference } from "./roundtableRunner";
 import { normalizeModelTokenUsage } from "./modelTokenUsage";
-import { isClaudeModel } from "../modelCatalog";
+import { modelProvider } from "../modelCatalog";
 
-type Store = Pick<SessionStore, "getSession" | "getSessionTurn" | "getWorkspace" | "getActiveAccount" | "getAccountAuth" | "resolveClaudeAccount" | "recordTokenUsage">;
+type Store = Pick<SessionStore, "getSession" | "getSessionTurn" | "getWorkspace" | "getActiveAccount" | "getAccountAuth" | "resolveClaudeAccount" | "recordTokenUsage">
+  & Partial<Pick<SessionStore, "resolveAgyAccount" | "resolveKiroAccount">>;
 const detail = (error: unknown) => error instanceof Error ? error.message : String(error);
 function validId(value: unknown): value is string { return typeof value === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(value); }
 function request(input: ConsultationRequest) {
@@ -109,17 +110,19 @@ export async function executeConsultation(input: { job: DiscussionJob; store: St
     const accountId = session.accountId ?? (await store.getActiveAccount(session.workspaceId))?.id ?? null;
     const auth = accountId ? await store.getAccountAuth(accountId) : null;
     const claude = await store.resolveClaudeAccount({ workspaceId: session.workspaceId, sessionId: session.id });
+    const agy = await store.resolveAgyAccount?.({ workspaceId: session.workspaceId, sessionId: session.id }) ?? null;
+    const kiro = await store.resolveKiroAccount?.({ workspaceId: session.workspaceId, sessionId: session.id }) ?? null;
     result.status = "running"; save();
     const run = async (model: string, effort: string, systemPrompt: string, prompt: string, key: string) => {
       signal.throwIfAborted();
       const answer = await (input.run ?? runRoundtableInference)({ model, effort, systemPrompt, prompt,
-        codexHome: workspace.codexHome, authRaw: auth?.authRaw, claudeConfigDir: claude?.configDir,
+        codexHome: workspace.codexHome, authRaw: auth?.authRaw, claudeConfigDir: claude?.configDir, agyConfigDir: agy?.configDir, kiroConfigDir: kiro?.configDir,
         signal, actorTools: { serverUrl: job.payload.serverUrl, session } });
       signal.throwIfAborted();
       if (!answer.responseText.trim()) throw new Error("Consultant produced no answer.");
       const usage = normalizeModelTokenUsage(answer.usage);
       if (usage) await store.recordTokenUsage([{ id: `consultation:${session.id}:${job.id}:${key}`, usageType: "background", source: "consultant",
-        workspaceId: session.workspaceId, sessionId: session.id, accountId: isClaudeModel(model) ? null : accountId, model, ...usage }]);
+        workspaceId: session.workspaceId, sessionId: session.id, accountId: modelProvider(model) !== "codex" ? null : accountId, model, ...usage }]);
       return answer.responseText.trim();
     };
     const prompt = JSON.stringify({ hostSession: { id: session.id, link: `threadex://threadex/${session.id}`,

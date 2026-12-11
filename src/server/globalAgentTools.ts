@@ -8,11 +8,11 @@ import { basename, delimiter, dirname, isAbsolute, resolve } from "node:path";
 import { Router } from "express";
 
 /**
- * Threadex-owned MCP servers and skills injected into every Codex and Claude Code turn that
- * Threadex starts. Nothing here writes the user's ~/.codex or ~/.claude: MCP servers travel as
+ * Threadex-owned MCP servers and skills injected into every Codex, Claude Code and Antigravity turn that
+ * Threadex starts. Nothing here writes the user's ~/.codex, ~/.claude or ~/.gemini: MCP servers travel as
  * turn-local configuration and skills are linked into Threadex-managed provider homes.
  */
-export const GLOBAL_AGENT_TOOL_PROVIDERS = ["codex", "claude"] as const;
+export const GLOBAL_AGENT_TOOL_PROVIDERS = ["codex", "claude", "agy", "kiro"] as const;
 export type GlobalAgentToolProvider = typeof GLOBAL_AGENT_TOOL_PROVIDERS[number];
 
 type GlobalToolTarget = { enabled: boolean; providers: GlobalAgentToolProvider[] };
@@ -311,6 +311,28 @@ export function claudeGlobalMcpServersConfig(servers: GlobalMcpServer[]): Record
   return Object.fromEntries(servers.map(server => [server.name, server.transport === "stdio"
     ? { type: "stdio" as const, command: server.command, args: server.args, env: server.env }
     : { type: "http" as const, url: server.url, ...(Object.keys(server.headers).length ? { headers: server.headers } : {}) }]));
+}
+
+export type AgyMcpServerConfig =
+  | { name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> }
+  | { type: "http"; name: string; url: string; headers?: Array<{ name: string; value: string }> };
+
+export function agyGlobalMcpServersConfig(servers: GlobalMcpServer[]): AgyMcpServerConfig[] {
+  return servers.map(server => server.transport === "stdio"
+    ? {
+        name: server.name,
+        command: server.command,
+        args: server.args,
+        env: Object.entries(server.env).map(([name, value]) => ({ name, value }))
+      }
+    : {
+        type: "http" as const,
+        name: server.name,
+        url: server.url,
+        ...(Object.keys(server.headers).length
+          ? { headers: Object.entries(server.headers).map(([name, value]) => ({ name, value })) }
+          : {})
+      });
 }
 
 /**

@@ -1,4 +1,4 @@
-import { MODEL_OPTIONS, isClaudeModel, modelLabel } from "../modelCatalog";
+import { MODEL_OPTIONS, isAgyModel, isClaudeModel, isKiroModel, modelLabel, modelProvider } from "../modelCatalog";
 import { useEffect, useState } from "react";
 
 type HelperModels = {
@@ -30,7 +30,7 @@ const helpers: Array<{ title: string; description: string; base: keyof HelperMod
 ];
 
 function optionLabel(model: string) {
-  return isClaudeModel(model) ? modelLabel(model) : `GPT-${modelLabel(model)}`;
+  return modelProvider(model) !== "codex" ? modelLabel(model) : `GPT-${modelLabel(model)}`;
 }
 
 export function HelperModelsSettingsPanel() {
@@ -82,6 +82,8 @@ export function HelperModelsSettingsPanel() {
   const changed = Boolean(settings && models && JSON.stringify(settings.models) !== JSON.stringify(models));
   const isDefault = Boolean(settings && models && JSON.stringify(settings.defaults) === JSON.stringify(models));
   const usesClaude = Boolean(models && Object.values(models).some(isClaudeModel));
+  const usesAgy = Boolean(models && Object.values(models).some(isAgyModel));
+  const usesKiro = Boolean(models && Object.values(models).some(isKiroModel));
 
   return <div className="settings-content auto-model-settings" role="tabpanel" aria-label="Helper models">
     <div className="settings-section-heading"><div><h2>Helper models</h2><p>Choose the models that run background helpers. Each helper switches to its promoted model for oversized input.</p></div></div>
@@ -100,6 +102,8 @@ export function HelperModelsSettingsPanel() {
         </div>
       </section>)}
       {usesClaude ? <p>Claude helpers use the session's or workspace's Claude account, falling back to the most recently used signed-in Claude account. Their usage is not counted against a Codex account.</p> : null}
+      {usesAgy ? <p>Antigravity helpers use the local <code>agy</code> CLI login. Their usage is not counted against a Codex account.</p> : null}
+      {usesKiro ? <p>Kiro helpers use the session's or workspace's Kiro account, falling back to this computer's <code>kiro-cli</code> login. They spend Kiro credits, not a Codex account.</p> : null}
       <div className="account-login-actions">
         <button className="secondary primary" type="submit" disabled={busy || !changed}>{busy ? "Saving…" : "Save models"}</button>
         <button className="secondary" type="button" disabled={busy || !settings || isDefault}

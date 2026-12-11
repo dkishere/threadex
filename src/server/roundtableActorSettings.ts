@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { Router } from "express";
-import { isClaudeModel, normalizeModelEffort } from "../modelCatalog";
+import { isAgyModel, isClaudeModel, isKiroModel, normalizeModelEffort } from "../modelCatalog";
 import { parseRoundtablePresets, type RoundtableLibrary, type RoundtablePreset } from "../roundtablePresets";
 
 export class RoundtableActorSettings {
@@ -13,7 +13,7 @@ export class RoundtableActorSettings {
       if (!Number.isSafeInteger(data.revision) || data.revision < 0) throw new Error("Invalid actor library revision.");
       // Older dropdowns allowed Codex-only levels on saved Claude actors.
       const actors = Array.isArray(data.actors) ? data.actors.map((actor: RoundtablePreset | null) =>
-        actor && typeof actor.model === "string" && isClaudeModel(actor.model) && (actor.effort === "minimal" || actor.effort === "ultra")
+        actor && typeof actor.model === "string" && (isClaudeModel(actor.model) || isAgyModel(actor.model) || isKiroModel(actor.model))
           ? { ...actor, effort: normalizeModelEffort(actor.model, actor.effort) } : actor) : data.actors;
       return { revision: data.revision, actors: parseRoundtablePresets(actors) };
     } catch (error) {

@@ -38,8 +38,8 @@ export function SessionPickOwnerButton({ sessionId, sessionTitle, onOpenGroupCha
     return () => { clearInterval(timer); controller.abort(); };
   }, [waiting, refresh]);
   function attach() {
-    if (!status?.projectId) return;
-    setGroupFollowUpDraft({ sessionId, title: sessionTitle, projectId: status.projectId, projectName: status.projectName ?? status.projectId });
+    if (!status?.projectId || !status.workspaceId) return;
+    setGroupFollowUpDraft({ sessionId, title: sessionTitle, workspaceId: status.workspaceId, projectId: status.projectId, projectName: status.projectName ?? status.projectId });
     onOpenGroupChat?.(status.projectId);
   }
   if (state.kind === "hidden") return null;

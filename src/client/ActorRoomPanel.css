@@ -85,6 +85,9 @@
 .actor-room-work-brief { margin: 0; white-space: pre-wrap; }
 .actor-room-error { color: #a53030; font-size: 12px; margin: 8px 12px; overflow-wrap: anywhere; }
 .actor-memory-notices { display: grid; gap: 8px; margin-top: 12px; }
+.actor-memory-notices-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #7c4a03; font-size: 12px; }
+.actor-memory-notices-header button { display: inline-flex; flex: none; align-items: center; gap: 4px; }
+.actor-memory-notices-header button svg { width: 14px; height: 14px; }
 .actor-memory-notice { display: flex; align-items: flex-start; gap: 10px; padding: 10px 8px 10px 12px; border: 1px solid #f1d9a6; border-radius: 8px; background: #fffaf0; font-size: 12px; }
 .actor-memory-notice > svg { flex: none; width: 16px; height: 16px; margin-top: 1px; color: #b7791f; }
 .actor-memory-notice-body { flex: 1; min-width: 0; display: grid; gap: 2px; }

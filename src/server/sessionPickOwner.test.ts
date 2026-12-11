@@ -17,7 +17,7 @@ const policy = { order: ["fake" as const], threshold: { fake: 0.5 } };
 const projects = [{ id: "web", name: "Web", roots: ["/repo"] }, { id: "ops", name: "Ops", roots: ["/ops"] }];
 const session = { id: "tx_user", workspaceId: "ws", cwd: "/repo/ui", title: "Share context pool", description: "Round table about a context pool" };
 
-function harness(respond?: DomainActorDependencies["respond"]) {
+function harness(respond?: DomainActorDependencies["respond"], startTask?: DomainActorDependencies["startTask"]) {
   const rooms = new Map<string, ActorRoom>();
   const persistence: ActorPersistence = {
     getWorkspace: async id => id === "ws" ? { id } as Awaited<ReturnType<ActorPersistence["getWorkspace"]>> : null,
@@ -39,7 +39,7 @@ function harness(respond?: DomainActorDependencies["respond"]) {
       load: async () => null, save: async (_key, entry) => entry, usage: async () => {} }),
     respond: async input => respond ? respond(input) : { text: "I will take it over", claim: true, claimKind: "full", claimScope: "The whole session", preparedPrompt: "Review the session and report." },
     maintain: async ({ actor }) => actor.memory, listProjects: async () => projects.map(({ id, name }) => ({ id, name })),
-    startTask: async input => { starts.push(input); return { sessionId: input.sessionId, turnId: input.turnId }; }, updateTask: async () => {} };
+    startTask: async input => { starts.push(input); return startTask ? startTask(input) : { sessionId: input.sessionId, turnId: input.turnId }; }, updateTask: async () => {} };
   const service = new DomainActorService(new DomainActorStore(persistence), deps);
   const create = async (id: string, projectIds: string[] = ["web"], extra: Partial<CreateDomainActor> = {}) => {
     await service.createActor("ws", { id, name: `Name ${id}`, model: MODEL_CATALOG.luna.id, memory, ...extra });
@@ -143,10 +143,70 @@ test("when every worker reports the session unrelated, the group chat's usual re
   assert.equal(pickOwnerStatus(await h.input()).eligible, true);
 });
 
-test("a takeover target names nobody and carries no task reference", async () => {
+test("a named follow-up stays in its project group chat and only its recipient can claim", async () => {
+  const h = harness();
+  await h.create("a"); await h.create("b"); await h.create("other", ["ops"]);
+  await h.create("claude", ["web"], { model: MODEL_CATALOG.claudeSonnet.id, allowedModels: [MODEL_CATALOG.claudeSonnet.id] });
+  const input = await h.input();
+  const body = { requestId: "r1", message: "@Name b, continue the MVP", chatProjectId: "web", namedActorIds: ["b"] };
+  for (const namedActorIds of [["other"], ["missing"], ["claude"], "b", Array(9).fill("b")]) {
+    rejects(() => pickOwnerRequest({ ...input, body: { ...body, namedActorIds } }), 400, "pick_owner_invalid");
+  }
+  rejects(() => pickOwnerRequest({ ...input, body: { ...body, chatProjectId: "ops" } }), 409, "session_project_unresolved");
+  rejects(() => pickOwnerRequest({ ...input, body: { ...body, workspaceId: "another-workspace" } }), 404, "session_not_found");
+  const { request, binding } = pickOwnerRequest({ ...input, body });
+  const round = await h.service.submit(request, binding);
+  assert.deepEqual(round.namedActorIds, ["b"]);
+  assert.deepEqual(round.stakeholderIds, ["b"]);
+  assert.equal(round.ownerActorId, "b");
+  assert.ok(round.userPrompt.startsWith(body.message + "\n"));
+  assert.equal(round.chatProjectId, "web");
+  assert.ok(actorRoundInGroupChat(round, "web"));
+  assert.equal(actorRoundInGroupChat(round, "ops"), false);
+  assert.deepEqual(h.starts.map(start => start.sessionId), [session.id]);
+  assert.equal((await h.service.submit(request, binding)).id, round.id);
+  assert.equal(h.starts.length, 1);
+});
+
+test("multiple mentioned actors can claim scope while only one takes over the session", async () => {
+  const h = harness(async ({ actor }) => ({ text: "I can take part", claim: true, claimKind: "partial",
+    claimScope: actor.id, preparedPrompt: "Review my part." }));
+  await h.create("a"); await h.create("b"); await h.create("unnamed");
+  const { request, binding } = pickOwnerRequest({ ...await h.input(), body: {
+    requestId: "r1", message: "@Name a and @Name b, continue", chatProjectId: "web", namedActorIds: ["a", "b"]
+  } });
+  const round = await h.service.submit(request, binding);
+  assert.deepEqual(round.stakeholderIds, ["a", "b"]);
+  assert.deepEqual(round.candidateSnapshots.map(candidate => candidate.actorId), ["a", "b"]);
+  assert.ok(round.ownerActorId && ["a", "b"].includes(round.ownerActorId));
+  assert.deepEqual(h.starts.map(start => start.sessionId), [session.id]);
+});
+
+test("retrying an unconfirmed launch keeps the original session, turn and actor", async () => {
+  let firstLaunch = true;
+  const h = harness(undefined, async input => {
+    if (firstLaunch) { firstLaunch = false; throw new Error("No queue receipt"); }
+    return { sessionId: input.sessionId, turnId: input.turnId };
+  });
+  await h.create("a"); await h.create("b");
+  const { request, binding } = pickOwnerRequest({ ...await h.input(), body: {
+    requestId: "r1", message: "@Name b, continue", chatProjectId: "web", namedActorIds: ["b"]
+  } });
+  const round = await h.service.submit(request, binding);
+  assert.equal(h.starts.length, 1);
+  assert.match((await h.service.getRoom("ws")).workItems[0].dispatchError ?? "", /No queue receipt/);
+  await h.service.retrySessionTakeoverLaunch("ws", round.id);
+  const first = h.starts[0];
+  assert.deepEqual(h.starts.map(start => [start.sessionId, start.turnId, start.workItem.ownerActorId]),
+    [[session.id, first.turnId, "b"], [session.id, first.turnId, "b"]]);
+  await assert.rejects(h.service.retrySessionTakeoverLaunch("ws", round.id), /No failed group follow-up launch/);
+  assert.equal((await h.service.getRoom("ws")).rounds.length, 1);
+});
+
+test("a takeover target carries no task reference or host work item", async () => {
   const h = harness();
   await h.create("a");
   const target = { sessionId: "tx_user", projectId: "web", model: MODEL_CATALOG.luna.id, takeover: true as const };
-  await assert.rejects(h.service.submit({ workspaceId: "ws", requestId: "x1", userPrompt: "Take it", namedActorIds: ["a"], sessionTarget: target }), /names no actor/);
+  await assert.rejects(h.service.submit({ workspaceId: "ws", requestId: "x1", userPrompt: "Take it", taskReference: "w", sessionTarget: target }), /carries no task reference/);
   await assert.rejects(h.service.submit({ workspaceId: "ws", requestId: "x2", userPrompt: "Take it", sessionTarget: { ...target, hostWorkItemId: "w" } }), /Invalid actor session target/);
 });

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DiscussionJobs } from "./discussionJobs";
-import { actorRoutingPrompt, type ActorMemory, type ActorMemoryContent, type ActorReply, type ActorRoom, type ActorRoomEvent, type ActorRound, type ActorRunningSession, type ActorWorkItem, type CreateDomainActor, type DomainActor, type SubmitActorRequest, type UpdateDomainActor } from "../domainActors";
+import { actorRoutingPrompt, type ActorMemory, type ActorMemoryContent, type ActorReply, type ActorRoom, type ActorRoomEvent, type ActorRound, type ActorRunningSession, type ActorWorkItem, type ActorWorkloadKind, type CreateDomainActor, type DomainActor, type SubmitActorRequest, type UpdateDomainActor } from "../domainActors";
 import { pickStakeholders, breakClaimTie, judgeClaimCoverage, type RecentActorRequest } from "./decision/actors";
 import type { Decision, DecisionResult, PurposePolicy } from "./decision/types";
 import { ActorMemoryConflict, actorById, DomainActorStore } from "./domainActorStore";
@@ -8,22 +8,23 @@ import { applyActorReorganization, parseActorReorganizationRequest, reorganizati
 import type { ActorReorganizationInitiator } from "../domainActors";
 import type { RingEvent } from "./eventRingLog";
 import { ACTOR_MODEL_SELECTION_INSTRUCTIONS, ACTOR_WORKFLOW_QUESTION, ACTOR_WORKLOAD_KIND_QUESTION, actorChosenModel, actorWorkflowAssessment, actorExecutionModels, actorInitiatingModel, actorModelOptions, actorRequestedExecution, actorTaskExecutionEffort, actorWorkloadKind } from "./domainActorModelSelection";
-import { actorAllowedModels, sharedActorAllowedModels, modelProvider, MODEL_OPTIONS, modelEfforts } from "../modelCatalog";
-import { actorClaudeAgentModel, actorModelPermitted, actorNativeAgentName, actorNativeChildren, actorNativeProvider, actorSessionWork, NATIVE_CHILD_PERMISSION_ERROR, SESSION_MENTION_HOST_ALLOCATION, type ActorNativeSignal } from "./actorNativeAgents";
+import { actorAllowedModels, sharedActorAllowedModels, DEFAULT_MODEL, modelProvider, MODEL_OPTIONS, modelEfforts } from "../modelCatalog";
+import type { AgyQuotaGroup } from "./agyAccountStore";
+import { actorClaudeAgentModel, actorModelPermitted, actorNativeAgentName, actorNativeChildren, actorNativeHostUnsupported, actorNativeProvider, actorSessionWork, NATIVE_CHILD_PERMISSION_ERROR, SESSION_MENTION_HOST_ALLOCATION, type ActorNativeSignal } from "./actorNativeAgents";
 import { actorAccessibleContextRoundIds, actorCanonicalUserMessages, actorConversationHistory, actorExecutionMessage, actorFollowupTurnId, actorRoomSourceNote } from "./domainActorContext";
 import type { ActorAllocation } from "../domainActors";
 import { actorAllocationBrief, validateActorAllocation } from "./domainActorAllocation";
 import { NATIVE_CHILD_DELEGATION_ERROR } from "./domainActorTools";
 import { actorAttachmentIdentity } from "./domainActorAttachments";
 import { actorTaskPromptOrigin, type PromptOrigin } from "./promptOrigin";
-import { selectCrossWorkspaceUserMessages, taskUpdateUserMessages, userMessageNamesActor, userMessageNamesWorkspace, type CrossWorkspaceUserMessage } from "./crossWorkspaceActors";
+import { selectCrossWorkspaceUserMessages, taskUpdateUserMessages, type CrossWorkspaceUserMessage } from "./crossWorkspaceActors";
 import type { ActorAttachment } from "../domainActors";
-import { actorInProjectChat, actorRoundChatKey, isActorDirectChatRound, type ActorProject, type ActorTaskBinding } from "../domainActors";
+import { actorInProjectChat, actorRoundChatKey, actorRoundIsIndividual, actorRoundUsesCatalogModels, isActorDirectChatRound, isActorGroupChatRound, type ActorProject, type ActorTaskBinding } from "../domainActors";
 import { actorTaskSelection, sameActorTaskSelection } from "./domainActorProject";
-import { ACTOR_BLOCKER_KINDS, ACTOR_BLOCKER_PROPOSAL_TIMEOUT_MS, actorBlockerActive, actorBlockerAskingUser, actorBlockerAwaitingUser, actorBlockerNeedsAssessment, actorBlockerOverdue, actorBlockerUserDecisionPrompt, requestActorBlockerUserDecision, actorBlockerContext, actorBlockerPendingDecision, approveActorBlockerProposal, closeActorBlocker, declareActorBlockerUnresolvable, escalateOverdueActorBlockers, findActorBlocker,
+import { ACTOR_BLOCKER_KINDS, ACTOR_BLOCKER_PROPOSAL_TIMEOUT_MS, actorBlockerActive, actorBlockerAskingUser, actorBlockerAwaitingUser, actorBlockerNeedsAssessment, actorBlockerOverdue, actorBlockerUserDecisionPrompt, requestActorBlockerUserDecision, actorBlockerContext, actorBlockerPendingDecision, approveActorBlockerProposal, closeActorBlocker, declareActorBlockerUnresolvable, dismissActorBlockerAsNotBlocker, escalateOverdueActorBlockers, findActorBlocker,
   proposeActorBlockerSolution, recordActorBlockerAttempt, rejectActorBlockerProposal, type ActorBlocker, type ActorBlockerContext, type ActorBlockerKind } from "../actorBlockers";
 import { answerDecisionsFromUserFollowUp, applyRunnerBlockerEvent, blockerTarget, openWorkBlocker, syncDependencyBlocker, taskAskingUserNatively } from "./domainActorBlockers";
-import { actorProjectIds, UNASSIGNED_ACTOR_PROJECT, type ActorMemoryDigestRecord, type ActorMemoryDigestTurnSummary } from "../domainActors";
+import { ACTOR_MEMORY_LONG_TERM_TARGET_CHARS, actorProjectIds, UNASSIGNED_ACTOR_PROJECT, type ActorMemoryDigestRecord, type ActorMemoryDigestTurnSummary } from "../domainActors";
 import { MEMORY_DIGEST_IDLE_MS, MEMORY_DIGEST_MIN_TURNS, memoryDigestActorIds, memoryDigestFinishedTurns, memoryDigestReadiness, memoryDigestSourceEventId,
   memoryDigestSummariesFor, recordMemoryDigest, type ActorMemoryDigestTurn } from "./actorMemoryDigest";
 
@@ -34,11 +35,14 @@ export type ActorTaskStart = {
   workspaceId: string; workItem: ActorWorkItem; owner: DomainActor; executor: DomainActor;
   userPrompt: string; advisories: Array<{ actorId: string; text: string; untrusted: true }>;
   memory: ActorMemory; requestId: string; sessionId: string; turnId: string;
+  parentSessionId?: string | null;
   allocationPeers?: Array<{ workItemId: string; actorId: string; sessionId: string; allocationId?: string }>;
   promptOrigin?: PromptOrigin;
 };
 export type DomainActorDependencies = {
-  resolveTaskBinding?: (input: SubmitActorRequest) => Promise<ActorTaskBinding>;
+  /** AGY quota group for actor assignment: "thirdParty" when Gemini quota is below the Claude/GPT group. */
+  agyQuotaGroup?: (input: { workspaceId: string; sessionId?: string | null }) => Promise<AgyQuotaGroup>;
+  resolveTaskBinding?:(input: SubmitActorRequest) => Promise<ActorTaskBinding>;
   /** Codex projects registered in the workspace's CODEX_HOME, in registry order. */
   listProjects?: (workspaceId: string) => Promise<ActorProject[]>;
   reviewTask?: (input: { workspaceId: string; workItem: ActorWorkItem; originalRequest: string; userPrompt: string; result: string;
@@ -47,7 +51,7 @@ export type DomainActorDependencies = {
   saveAttachments?: (workspaceId: string, requestId: string, attachments: ActorAttachment[]) => Promise<ActorAttachment[]>;
   decide: Decision;
   policy: (purpose: string) => PurposePolicy;
-  respond: (input: { actor: DomainActor; round: ActorRound; treeActors: DomainActor[]; runningSessions: ActorRunningSession[]; signal: AbortSignal; onEvent?: (event: unknown) => void }) => Promise<{ text: string; claim: boolean; intent?: "work" | "discussion"; inRole?: boolean; claimKind?: "full" | "partial"; claimScope?: string; preparedPrompt?: string; title?: string; contextRoundIds?: string[]; briefContextRoundIds?: string[]; model?: string; effort?: string; executorActorId?: string }>;
+  respond: (input: { actor: DomainActor; round: ActorRound; treeActors: DomainActor[]; runningSessions: ActorRunningSession[]; signal: AbortSignal; onEvent?: (event: unknown) => void }) => Promise<{ text: string; claim: boolean; intent?: "work" | "discussion"; inRole?: boolean; claimKind?: "full" | "partial"; claimScope?: string; preparedPrompt?: string; title?: string; contextRoundIds?: string[]; briefContextRoundIds?: string[]; model?: string; effort?: string; workloadKind?: ActorWorkloadKind; executorActorId?: string }>;
   planClaims?: (input: { round: ActorRound; messages: string[]; onEvent?: (event: unknown) => void }) => Promise<unknown>;
   /** roleChangeQuote is the verbatim request text justifying a role rewrite; "" or absent when the role is unchanged. */
   maintain: (input: { actor: DomainActor; event: ActorRoomEvent; baseVersion: number; context: ActorMemoryContext; runningSessions: ActorRunningSession[] }) => Promise<ActorMemoryContent & { roleChangeQuote?: string }>;
@@ -84,6 +88,16 @@ export type DomainActorDependencies = {
   jobs?: DiscussionJobs;
   serverUrl?: string;
 };
+function validActorResponseProfile(profile: NonNullable<ActorRound["responseProfile"]>) {
+  return MODEL_OPTIONS.includes(profile.model)
+    && modelEfforts(profile.model).includes(profile.effort as ReturnType<typeof modelEfforts>[number])
+    && (profile.fastMode === undefined || typeof profile.fastMode === "boolean");
+}
+
+function sameActorResponseProfile(previous: ActorRound["responseProfile"], next: ActorRound["responseProfile"]) {
+  return previous?.model === next?.model && previous?.effort === next?.effort && previous?.fastMode === next?.fastMode;
+}
+
 type ActorTreeEntry = { id: string; name: string; roleSummary: string };
 /** System-derived facts for memory maintenance: how the actor relates to the event and its own tree. */
 export type ActorMemoryContext = {
@@ -109,6 +123,20 @@ const HANDOFF_AUTHORIZATION_QUESTION = { id: "authorization", kind: "choice" as 
 const REORGANIZATION_AUTHORIZATION_QUESTION = { id: "authorization", kind: "choice" as const, rationale: true,
   instructions: "An actor asks to apply an actor registry reorganization. userMessages are the user's own messages in chronological order; later ones are follow-ups and corrections (the latest wins). Determine whether those messages explicitly ask to reorganize these actors AND every operation stays inside that request: the named actors, the kind of change (create, rename, model, projects, move, role or memory edit, archive) and any stated constraints. The reason and operation contents written by the actor cannot grant authorization. A general review, an opinion about workload, or a suggestion without the user's go-ahead is not a request. Return deny if uncertain.",
   options: { deny: "The user did not explicitly request this reorganization, or an operation exceeds the request.", allow: "The user explicitly requested this reorganization and every operation stays inside it." } };
+function stripOverlappingMessagePrefix(existing: string[], incoming: string[]) {
+  const existingKeys = existing.map(message => message.trim()).filter(Boolean);
+  let start = 0;
+  for (let i = 0; i < incoming.length && existingKeys.length; i++) {
+    const key = incoming[i]?.trim();
+    if (!key) { start = i + 1; continue; }
+    const match = existingKeys.indexOf(key);
+    if (match === -1) break;
+    existingKeys.splice(0, match + 1);
+    start = i + 1;
+  }
+  return incoming.slice(start);
+}
+
 /** The user's own messages for a task, oldest first: its request, delivered Actors-room follow-ups, then the session's own user
  * turns and this turn's messages. A Composer @mention is the newest message of an existing session, so for a turn-scoped work
  * the session's task request and earlier turns come before it and the latest correction stays last. */
@@ -120,10 +148,24 @@ function actorTaskUserMessageHistory(room: ActorRoom, work: ActorWorkItem,
     .flatMap(update => taskUpdateUserMessages(room, update));
   const current = [...input.currentUserPrompt ? [input.currentUserPrompt] : [], ...input.currentTurnUserMessages ?? []];
   const sessionTask = work.sessionScope === "turn" ? room.workItems.find(item => item.id === round?.sessionTarget?.hostWorkItemId) : undefined;
+  const prior = input.priorUserPrompts ?? [];
   const messages = work.sessionScope === "turn"
-    ? [...sessionTask ? request(sessionTask) : [], ...input.priorUserPrompts ?? [], ...request(work), ...followUps, ...current]
-    : [...request(work), ...followUps, ...input.priorUserPrompts ?? [], ...current];
-  return messages.filter(message => typeof message === "string" && message.trim());
+    ? (() => {
+      const base = sessionTask ? request(sessionTask) : [];
+      return [...base, ...stripOverlappingMessagePrefix(base, prior), ...request(work), ...followUps, ...current];
+    })()
+    : (() => {
+      const base = [...request(work), ...followUps];
+      return [...base, ...stripOverlappingMessagePrefix(base, prior), ...current];
+    })();
+  const result: string[] = [];
+  for (const message of messages) {
+    if (typeof message !== "string") continue;
+    const key = message.trim();
+    if (!key || result.at(-1)?.trim() === key) continue;
+    result.push(message);
+  }
+  return result;
 }
 
 /** Actors the user @mentioned for this task: in its request or in a delivered Actors-room follow-up. */
@@ -168,6 +210,25 @@ function withCoverageGap(round: ActorRound, error: string | null) {
 
 function actorMentionList(round: Pick<ActorRound, "actorSnapshots">, actorIds: readonly string[]) {
   return actorIds.map(id => `@${round.actorSnapshots.find(actor => actor.id === id)?.name ?? id}`).join(", ");
+}
+
+/** Ordinary-session Composer @mentions have no group-chat reply list, so surface each named actor's refusal/error directly. */
+function formatComposerMentionNoClaimsError(round: Pick<ActorRound, "actorSnapshots" | "namedActorIds" | "replies">) {
+  const base = `${actorMentionList(round, round.namedActorIds)} did not take this prompt; nothing ran in this session and no other actor was added.`;
+  const clip = (text: string) => {
+    const normalized = text.replace(/\s+/g, " ").trim();
+    return normalized.length > 240 ? `${normalized.slice(0, 237)}...` : normalized;
+  };
+  const reasons = round.namedActorIds.flatMap(actorId => {
+    const reply = round.replies.find(entry => entry.actorId === actorId);
+    const raw = reply?.text?.trim() || reply?.error?.trim() || "";
+    if (!raw) return [];
+    const name = round.actorSnapshots.find(actor => actor.id === actorId)?.name ?? actorId;
+    return [{ name, reason: clip(raw) }];
+  });
+  if (!reasons.length) return base;
+  if (round.namedActorIds.length === 1 && reasons.length === 1) return `${base} Reason: ${reasons[0].reason}`;
+  return `${base} Reasons: ${reasons.map(entry => `@${entry.name}: ${entry.reason}`).join("; ")}`;
 }
 
 /** A session @mention never adds other actors, so mentioned actors without a claim and work the plan left uncovered are reported. */
@@ -282,7 +343,8 @@ export function rejectedMemoryField(field: "longTerm" | "rolling", previous: str
   const before = previous.trim(), after = next.trim();
   if (!before || before === after) return null;
   if (after && MEMORY_PLACEHOLDER.test(after)) return `placeholder ${JSON.stringify(after.slice(0, 40))} instead of content`;
-  if (field === "longTerm" && before.length >= 500 && after.length < before.length * 0.2) return `collapsed from ${before.length} to ${after.length} characters`;
+  // Self-compaction of an over-budget longTerm may shrink it below 20%, but never below half its budget.
+  if (field === "longTerm" && before.length >= 500 && after.length < Math.min(before.length * 0.2, ACTOR_MEMORY_LONG_TERM_TARGET_CHARS / 2)) return `collapsed from ${before.length} to ${after.length} characters`;
   for (const [script, pattern] of Object.entries(FOREIGN_SCRIPTS)) {
     const added = (after.match(pattern)?.length ?? 0) - (before.match(pattern)?.length ?? 0);
     if (added >= 30 && added > after.length * 0.1) return `switched language (${added} new ${script} characters)`;
@@ -303,7 +365,7 @@ function memoryContext(room: ActorRoom, event: ActorRoomEvent, actor: DomainActo
 function stakeholderSelectionError(candidateCount: number, decision?: DecisionResult): string {
   if (!candidateCount) return "No root actors are available. Create a root actor, then send a new request.";
   const reasons = { not_configured: "API key is not configured", http_error: "request failed", timeout: "request timed out", invalid_response: "response was invalid", unsupported: "request is unsupported" };
-  const backends = { jev: "Jev", openai: "OpenAI Decisions", llm: "LLM simulation", fake: "Test backend" };
+  const backends = { jev: "Jev", google: "Google Decisions", openai: "OpenAI Decisions", llm: "LLM simulation", fake: "Test backend" };
   const attempts = decision && !decision.ok ? decision.attempts.flatMap(attempt =>
     Object.hasOwn(backends, attempt.backend) && Object.hasOwn(reasons, attempt.reason)
       ? [`${backends[attempt.backend]}: ${attempt.backend === "llm" && attempt.reason === "not_configured" ? "Codex/Claude helper runner is unavailable" : reasons[attempt.reason]}`] : []) : [];
@@ -325,6 +387,11 @@ export class DomainActorService {
   private readonly reviewWrites = new Map<string, Promise<void>>();
   /** Workspace-and-project keys whose collective memory digest is running in this process. */
   private readonly memoryDigestRuns = new Set<string>();
+  /** Only AGY-initiated assignment consults quota; a failed read keeps the Gemini ladder. */
+  private async agyQuotaGroupFor(workspaceId: string, initiatingModel: string | undefined, sessionId?: string | null): Promise<AgyQuotaGroup> {
+    if (!this.deps.agyQuotaGroup || modelProvider(initiatingModel ?? DEFAULT_MODEL) !== "agy") return "gemini";
+    try { return await this.deps.agyQuotaGroup({ workspaceId, sessionId }); } catch { return "gemini"; }
+  }
   constructor(readonly store: DomainActorStore, readonly deps: DomainActorDependencies) {
     if (deps.replyTimeoutMs !== undefined && (!Number.isFinite(deps.replyTimeoutMs) || deps.replyTimeoutMs <= 0 || deps.replyTimeoutMs > 120_000)) throw new Error("Actor reply inactivity limit must be between zero and 120 seconds.");
   }
@@ -383,6 +450,11 @@ export class DomainActorService {
     return this.store.getRoom(workspaceId);
   }
   async listActors(workspaceId: string) { return (await this.getRoom(workspaceId)).actors; }
+  async getProjectActorRoom(workspaceId: string) {
+    const room = await this.getRoom(workspaceId);
+    const projects = await this.listProjects(workspaceId);
+    return { room: projects ? await this.store.ensureProjectActors(room, projects) : room, projects };
+  }
   createActor(workspaceId: string, input: CreateDomainActor) { return this.store.create(workspaceId, input); }
   async reparentActor(workspaceId: string, id: string, input: Parameters<DomainActorStore["reparent"]>[2], callerActorId?: string, managementWorkItemId?: string) {
     const actor = await this.store.reparent(workspaceId, id, input, callerActorId, managementWorkItemId);
@@ -563,16 +635,16 @@ export class DomainActorService {
       if (typeof target.sessionId !== "string" || !target.sessionId || typeof target.projectId !== "string" || !target.projectId || typeof target.model !== "string" || !target.model
         || target.hostWorkItemId !== undefined && (typeof target.hostWorkItemId !== "string" || !target.hostWorkItemId)
         || target.takeover !== undefined && (target.takeover !== true || target.hostWorkItemId !== undefined)) throw new Error("Invalid actor session target.");
-      // Pick owner names nobody: the session's project group chat picks its owner.
-      if (target.takeover && (input.namedActorIds?.length || input.taskReference || input.attachments?.length || input.responseProfile)) throw new Error("Pick owner names no actor and carries no task reference, attachments or reply gear.");
-      if (!target.takeover && !input.namedActorIds?.length || input.taskReference || input.attachments?.length || input.responseProfile) throw new Error("A session @mention names its actors and carries no task reference, attachments or reply gear.");
-      if (input.chatProjectId !== undefined && input.chatProjectId !== target.projectId) throw new Error("A session @mention uses the session's own project chat.");
+      if (target.takeover && (input.taskReference || input.attachments?.length || input.responseProfile)) throw new Error("Pick owner carries no task reference, attachments or reply gear.");
+      if (!target.takeover && (!input.namedActorIds?.length || input.taskReference || input.attachments?.length || input.responseProfile)) throw new Error("A session @mention names its actors and carries no task reference, attachments or reply gear.");
+      if (input.chatProjectId !== undefined && input.chatProjectId !== target.projectId) throw new Error("An existing-session request uses the session's own project chat.");
       input = { ...input, chatProjectId: target.projectId };
     }
     // Individual requests have no group-chat partition, but retain the source
     // project for selecting a new task. Session mentions use their own binding.
     const sourceProjectId = !input.taskReference && !input.sessionTarget ? input.chatProjectId?.trim() || null : null;
-    const chatProjectId = new Set(input.namedActorIds ?? []).size === 1 || input.taskReference ? undefined : input.chatProjectId?.trim() || null;
+    const chatProjectId = actorRoundIsIndividual({ namedActorIds: [...new Set(input.namedActorIds ?? [])], sessionTarget: input.sessionTarget })
+      || input.taskReference ? undefined : input.chatProjectId?.trim() || null;
     input = { ...input, chatProjectId };
     // A legacy round read into a project chat is retried as saved: its project selection is not reinterpreted.
     const bindingProjectId = sourceProjectId ?? chatProjectId;
@@ -593,20 +665,19 @@ export class DomainActorService {
       }
       input = { ...input, newSessionProjectId: bindingProjectId };
     }
-    const sameChat = (round: ActorRound) => (round.namedActorIds.length === 1 ? chatProjectId === undefined : actorRoundChatKey(round) === (chatProjectId ?? null))
+    const sameChat = (round: ActorRound) => (actorRoundIsIndividual(round) ? chatProjectId === undefined : actorRoundChatKey(round) === (chatProjectId ?? null))
       && JSON.stringify(round.sessionTarget ?? null) === JSON.stringify(input.sessionTarget ?? null);
     const taskSelection = actorTaskSelection(input);
     input = { ...input, ...taskSelection };
     if (input.approvalPolicy !== undefined && !["untrusted", "on-request", "granular", "never"].includes(input.approvalPolicy)) throw new Error("Invalid actor approval policy.");
     if (!input.requestId || input.requestId.length > 100 || typeof input.userPrompt !== "string" || (!input.userPrompt.trim() && !input.attachments?.length) || input.userPrompt.length > 100_000) throw new Error("Invalid actor request.");
+    if (input.responseProfile && !validActorResponseProfile(input.responseProfile)) throw new Error("Invalid actor response gear.");
     if (input.attachments !== undefined && (!Array.isArray(input.attachments) || input.attachments.length > 20 || input.attachments.some(file => !file || typeof file.name !== "string"))) throw new Error("Invalid actor attachments.");
     if (input.attachments?.length) {
       if (input.taskReference) throw new Error("Attachments on existing-task updates are not supported; send a new actor message.");
       if (!this.deps.saveAttachments) throw new Error("Actor attachment storage is unavailable.");
       input = { ...input, attachments: await this.deps.saveAttachments(input.workspaceId, input.requestId, input.attachments) };
     }
-    if (input.responseProfile && (!MODEL_OPTIONS.includes(input.responseProfile.model)
-      || !modelEfforts(input.responseProfile.model).includes(input.responseProfile.effort as ReturnType<typeof modelEfforts>[number]))) throw new Error("Invalid actor response gear.");
     if (input.taskReference && Object.keys(taskSelection).length) throw new Error("An existing actor task keeps its project and cwd; send a new request to select another project.");
     const savedRound = input.taskReference ? undefined : (await this.getRoom(input.workspaceId)).rounds.find(round => round.requestId === input.requestId);
     if (savedRound && (!sameActorTaskSelection(savedRound.taskSelection, taskSelection) || !sameChat(savedRound))) throw new Error("Actor request ID was reused with different input.");
@@ -621,7 +692,7 @@ export class DomainActorService {
       const existing = current.rounds.find(round => round.requestId === input.requestId);
       if (existing && (existing.userPrompt !== input.userPrompt || actorAttachmentIdentity(existing.attachments) !== actorAttachmentIdentity(input.attachments) || JSON.stringify(existing.namedActorIds) !== JSON.stringify([...new Set(input.namedActorIds ?? [])])
         || !sameActorTaskSelection(existing.taskSelection, taskSelection) || !sameChat(existing)
-        || existing.approvalPolicy !== input.approvalPolicy || existing.responseProfile?.model !== input.responseProfile?.model || existing.responseProfile?.effort !== input.responseProfile?.effort)) throw new Error("Actor request ID was reused with different input.");
+        || existing.approvalPolicy !== input.approvalPolicy || !sameActorResponseProfile(existing.responseProfile, input.responseProfile))) throw new Error("Actor request ID was reused with different input.");
       // During migration an older API may still hold a valid in-process lease.
       // Do not install a completed observer job over that active execution.
       if (existing && ["queued", "responding"].includes(existing.status) && existing.lease && existing.lease.until > this.now()
@@ -663,7 +734,7 @@ export class DomainActorService {
       if (existing) {
         if (existing.userPrompt !== input.userPrompt || actorAttachmentIdentity(existing.attachments) !== actorAttachmentIdentity(input.attachments) || JSON.stringify(existing.namedActorIds) !== JSON.stringify([...new Set(input.namedActorIds ?? [])])
           || !sameActorTaskSelection(existing.taskSelection, taskSelection) || !sameChat(existing)
-          || existing.approvalPolicy !== input.approvalPolicy || existing.responseProfile?.model !== input.responseProfile?.model || existing.responseProfile?.effort !== input.responseProfile?.effort) throw new Error("Actor request ID was reused with different input.");
+          || existing.approvalPolicy !== input.approvalPolicy || !sameActorResponseProfile(existing.responseProfile, input.responseProfile)) throw new Error("Actor request ID was reused with different input.");
         if (existing.status !== "queued" && existing.status !== "responding") return { round: clone(existing), acquired: false };
         if (existing.lease && existing.lease.until > this.now()) return { round: clone(existing), acquired: false };
         existing.lease = lease;
@@ -677,11 +748,10 @@ export class DomainActorService {
       if (chat !== undefined && named.some(id => !actorInProjectChat(room.actors, id, chat))) throw new Error("Named actors must belong to this group chat's project.");
       // A session @mention also validates here: the named actors must still belong to the session's project.
       if (input.sessionTarget && named.some(id => !actorInProjectChat(room.actors, id, input.sessionTarget!.projectId))) throw new Error("Mentioned actors must belong to this session's project.");
-      // Only the actors the user @mentioned in a session take part; nobody else is picked for unclaimed work.
-      // Pick owner names nobody, so its project group chat picks as usual.
-      const candidates = named.length === 1 || input.sessionTarget && !input.sessionTarget.takeover ? namedActors
+      // Explicit recipients of an existing-session request define its candidate pool.
+      const candidates = named.length === 1 || input.sessionTarget && named.length ? namedActors
         : [...namedActors, ...room.actors.filter(actor => !actor.parentActorId && !named.includes(actor.id) && actorInProjectChat(room.actors, actor.id, chat ?? null))];
-      const inChat = (prior: ActorRound) => prior.namedActorIds.length === 1 || chat === undefined || actorRoundChatKey(prior) === chat;
+      const inChat = (prior: ActorRound) => actorRoundIsIndividual(prior) || chat === undefined || actorRoundChatKey(prior) === chat;
       const previousOwnerId = [...room.rounds].reverse().find(round => round.ownerActorId && inChat(round))?.ownerActorId ?? undefined;
       const round: ActorRound = { id: roundId, requestId: input.requestId, userPrompt: input.userPrompt, namedActorIds: named,
         ...(input.crossWorkspaceOrigin ? { crossWorkspaceOrigin: clone(input.crossWorkspaceOrigin) } : {}),
@@ -719,14 +789,30 @@ export class DomainActorService {
     return (await this.getRoom(input.workspaceId)).rounds.find(round => round.id === result.round.id)!;
   }
 
+  /** Retries the saved task reservation without turning the follow-up into a new request. */
+  async retrySessionTakeoverLaunch(workspaceId: string, roundId: string) {
+    const room = await this.getRoom(workspaceId);
+    const round = room.rounds.find(candidate => candidate.id === roundId);
+    const target = round?.sessionTarget;
+    const work = room.workItems.find(item => item.id === round?.workItemId);
+    if (!target?.takeover || round?.stoppedAt || !work?.sessionTakeover || work.taskSessionId !== target.sessionId
+      || work.cancelledAt || work.dispatched || !work.dispatchError) {
+      throw new Error("No failed group follow-up launch to retry.");
+    }
+    if (![work.ownerActorId, work.executorActorId].every(id => actorInProjectChat(room.actors, id, target.projectId))) {
+      throw new Error("The owner and executor must still belong to this session's project.");
+    }
+    await this.dispatch(workspaceId, work.id);
+    return { roundId };
+  }
+
   /**
    * Manually retries one failed or timed-out stakeholder reply. Only that actor speaks
    * again; saved replies of other actors are reused. Rounds that already reserved or
    * started work are excluded so a retry can never duplicate a task.
    */
   async retryReply(workspaceId: string, roundId: string, actorId: string, responseProfile?: ActorRound["responseProfile"]): Promise<ActorRound> {
-    if (responseProfile !== undefined && (!responseProfile || !MODEL_OPTIONS.includes(responseProfile.model)
-      || !modelEfforts(responseProfile.model).includes(responseProfile.effort as ReturnType<typeof modelEfforts>[number]))) throw new Error("Invalid actor response gear.");
+    if (responseProfile !== undefined && (!responseProfile || !validActorResponseProfile(responseProfile))) throw new Error("Invalid actor response gear.");
     // Detached-job recovery of interrupted rounds runs in getRoom.
     await this.getRoom(workspaceId);
     const lease = { owner: `${this.workerId}:${randomUUID()}`, until: this.responseLeaseUntil() };
@@ -734,6 +820,9 @@ export class DomainActorService {
       actorById(room, actorId);
       const round = room.rounds.find(round => round.id === roundId);
       if (!round || !round.stakeholderIds.includes(actorId)) throw new Error("Chat reply not found in this round.");
+      if (round.sessionTarget?.takeover && !actorInProjectChat(room.actors, actorId, round.sessionTarget.projectId)) {
+        throw new Error("Mentioned actors must still belong to this session's project.");
+      }
       if (round.actorSnapshots.some(snapshot => !room.actors.some(actor => actor.id === snapshot.id)))
         throw new Error("This discussion includes a deleted worker. Send a new request instead of retrying its snapshots.");
       if (round.status === "queued" || round.status === "responding") {
@@ -747,7 +836,7 @@ export class DomainActorService {
         throw new Error("This round already reserved or started work; send a new message to ask this actor again.");
       // Keep the failed attempt for history; respond() only runs speakers without a reply.
       (round.retriedReplies ??= []).push({ ...clone(failed), retriedAt: new Date(this.now()).toISOString() });
-      if (responseProfile) (round.replyResponseProfiles ??= {})[actorId] = clone(responseProfile);
+      if (responseProfile && !round.sessionTarget?.takeover) (round.replyResponseProfiles ??= {})[actorId] = clone(responseProfile);
       round.replies = round.replies.filter(reply => reply !== failed);
       round.status = "responding"; round.error = null;
       round.deadline = new Date(this.now() + this.replyTimeoutMs()).toISOString();
@@ -839,8 +928,8 @@ export class DomainActorService {
       if (workItem.cancelledAt && update?.status !== "delivered") throw new Error("This task was cancelled; send a new request instead.");
       if (continuation && update?.status !== "delivered") {
         if (workItem.dispatchKey !== continuation.dispatchKey || workItem.executorActorId !== continuation.executorActorId
-          || !actorAllowedModels(actorById(room, workItem.ownerActorId)).includes(continuation.model)
-          || !actorAllowedModels(actorById(room, workItem.executorActorId)).includes(continuation.model)
+          || !actorModelPermitted(room, { ...workItem, model: continuation.model, groupChatModelSelection: continuation.groupChatModelSelection,
+            handoffModelSelection: continuation.handoffModelSelection })
           || workItem.dispatchLease || workItem.assignmentRequests.some(request => request.status === "pending")) throw new Error("Continuation binding or permissions changed; inspect the existing task before retrying.");
         // A running, queued or still-delivering task does not block: the follow-up joins
         // its session's pending-turn queue, which keeps arrival order and starts it next.
@@ -913,6 +1002,9 @@ export class DomainActorService {
   }
   private async runRound(workspaceId: string, round: ActorRound, leaseOwner: string, onEvent: () => void) {
     const decide: Decision = request => this.deps.decide({ ...request, onEvent });
+    const groupChatModelSelection = isActorGroupChatRound(round) ? true as const : undefined;
+    const handoffModelSelection = round.crossWorkspaceOrigin ? true as const : undefined;
+    const useCatalogModels = actorRoundUsesCatalogModels(round);
     // Only a direct, recent follow-up gets prior-task context: any other group round
     // in between, or a long gap, means the user may have changed topic.
     let recentRequests: RecentActorRequest[] | undefined;
@@ -942,12 +1034,12 @@ export class DomainActorService {
           claimantIds: lastGroupRound.replies.filter(reply => reply.status === "claimed").map(reply => reply.actorId) }];
       // Group follow-ups can bypass picking without bypassing reference delivery,
       // actor binding, permissions, or the pending-turn queue's idempotency.
-      if (direct && !actorRequestedExecution([round.userPrompt]) && this.deps.updateTask && !round.routingDecisions.fastTrack
+      if (direct && !round.sessionTarget && !actorRequestedExecution([round.userPrompt]) && this.deps.updateTask && !round.routingDecisions.fastTrack
         && (previous?.workItemIds?.length ?? 1) === 1 && work?.dispatched && !work.parentWorkItemId && !work.delegatedTask && !work.dispatchLease
         && !room.archivedSessionIds?.includes(work.taskSessionId)
         && !work.assignmentRequests.some(item => item.status === "pending")
-        && actorAllowedModels(actorById(room, work.ownerActorId)).includes(work.model)
-        && actorAllowedModels(actorById(room, work.executorActorId)).includes(work.model)
+        && actorModelPermitted(room, work)
+        && (!round.responseProfile || modelProvider(round.responseProfile.model) === modelProvider(work.model))
         && (!round.taskBinding || original?.taskBinding?.cwd === round.taskBinding.cwd)
         && (!round.approvalPolicy || original?.approvalPolicy === round.approvalPolicy)) {
         const decision = await decide({ purpose: "sh_pick", audit: { workspaceId, roundId: round.id, workItemId: `${round.id}:fast-track` },
@@ -1007,6 +1099,7 @@ export class DomainActorService {
       return clone(current);
     });
     const runningSessions = await this.runningSessions(workspaceId);
+    const sequentialGearbox = Boolean(round.responseProfile && round.namedActorIds.length > 0);
     const respond = async (actorId: string) => {
       // Cancellation is durable: API and inference may run in different processes.
       const savedReply = async () => {
@@ -1016,9 +1109,9 @@ export class DomainActorService {
       };
       if (await savedReply()) return;
       const actor = candidates.find(actor => actor.id === actorId)!;
-      // Gearbox dialogs take turns. Give each speaker its own inactivity window,
-      // and renew the durable lease before starting the next speaker.
-      if (round.responseProfile) {
+      // Named gearbox dialogs take turns in recipient order with separate deadlines.
+      // Unmentioned group-chat picking runs picked stakeholders in parallel.
+      if (sequentialGearbox) {
         round = await this.changeRound(workspaceId, round.id, leaseOwner, current => {
           current.deadline = new Date(this.now() + this.replyTimeoutMs()).toISOString();
           current.lease!.until = this.responseLeaseUntil();
@@ -1076,7 +1169,8 @@ export class DomainActorService {
           reply = { actorId, status: response.claim ? "claimed" : "opinion", text: response.text,
             ...(response.intent !== undefined ? { intent: response.intent, inRole: response.inRole } : {}),
             ...(response.claim ? { proposedModel, ...(typeof response.model === "string" ? { modelSource: "actor" as const } : {}),
-              ...(typeof response.effort === "string" ? { proposedEffort: response.effort } : {}), executorActorId, preparedPrompt: response.preparedPrompt,
+              ...(typeof response.effort === "string" ? { proposedEffort: response.effort } : {}),
+              ...(response.workloadKind ? { proposedWorkloadKind: response.workloadKind } : {}), executorActorId, preparedPrompt: response.preparedPrompt,
               // An actor chat task is the whole request: no partial scope reaches coverage or owner Decision.
               ...(directChat ? { claimKind: "full" as const } : { claimKind: response.claimKind ?? "full", claimScope: response.claimScope }),
               ...(typeof response.title === "string" && response.title.trim() ? { title: response.title.trim().slice(0, 200) } : {}),
@@ -1096,12 +1190,12 @@ export class DomainActorService {
       if (round.responseProfile) await this.deps.notify?.(workspaceId);
     };
     const speakers = round.stakeholderIds.filter(id => !round.replies.some(reply => reply.actorId === id));
-    if (round.responseProfile) { for (const actorId of speakers) await respond(actorId); }
+    if (sequentialGearbox) { for (const actorId of speakers) await respond(actorId); }
     else await Promise.all(speakers.map(respond));
     round = await this.changeRound(workspaceId, round.id, leaseOwner, current => clone(current));
     let claims = round.replies.filter(reply => reply.status === "claimed");
     if (!claims.length) {
-      const allUnrelated = round.namedActorIds.length !== 1 && (!round.sessionTarget || round.sessionTarget.takeover) && round.stakeholderIds.length > 0
+      const allUnrelated = round.namedActorIds.length !== 1 && (!round.sessionTarget || round.sessionTarget.takeover && !round.namedActorIds.length) && round.stakeholderIds.length > 0
         && round.stakeholderIds.every(id => round.replies.some(reply => reply.actorId === id
           && reply.status === "opinion" && reply.intent === "work" && reply.inRole === false));
       if (allUnrelated) {
@@ -1121,7 +1215,7 @@ export class DomainActorService {
       await this.changeRound(workspaceId, round.id, leaseOwner, current => { current.status = "no_claims"; current.error = current.sessionTarget?.takeover
         ? "No actor took over this session; it keeps no owner and nothing ran there. Pick owner again later or @mention a worker from the session."
         : current.sessionTarget
-        ? `${actorMentionList(current, current.namedActorIds)} did not take this prompt; nothing ran in this session and no other actor was added. See the replies for the reason.`
+        ? formatComposerMentionNoClaimsError(current)
         : "No actor claimed this request. All work remains unpicked; send a follow-up naming an actor."; });
     } else {
       const eligible = (replies: ActorReply[]) => {
@@ -1168,7 +1262,7 @@ export class DomainActorService {
       // Automatic claims are advice for one owner, not mandatory child executions.
       // Preserve explicit multi-actor requests and already saved allocations.
       // A failed partial-claim plan falls back to owner-led routing instead of blocking the claims.
-      let ownerLed = partialClaims && !round.allocation && (round.namedActorIds.length === 0 || !!round.allocationFallback);
+      let ownerLed = partialClaims && !round.allocation && (round.sessionTarget?.takeover || round.namedActorIds.length === 0 || !!round.allocationFallback);
       let split = partialClaims && !ownerLed;
       const room = await this.store.getRoom(workspaceId);
       const directFullClaim = round.stakeholderIds.length === 1 && claims.length === 1 && claims[0].claimKind !== "partial";
@@ -1252,20 +1346,15 @@ export class DomainActorService {
       }
       // The claiming actor's explicit allowed model is final; the small Decision model selects only as a fallback.
       const executingClaims = split ? claims : claims.filter(reply => reply.actorId === selected.actorId);
-      const executionModelsFor = (reply: ActorReply) => {
-        const owner = round.actorSnapshots.find(actor => actor.id === reply.actorId)!;
-        const executor = round.actorSnapshots.find(actor => actor.id === (reply.executorActorId ?? reply.actorId))!;
-        return actorExecutionModels(sharedActorAllowedModels(owner, executor), actorInitiatingModel(round, reply.actorId));
-      };
       // A user-named model runs whenever both actors allow it, even outside the gear's provider: the user chose it.
       // Only a session @mention stays within its session's provider, because the work runs in that session.
       const requestableModelsFor = (reply: ActorReply) => {
         const owner = round.actorSnapshots.find(actor => actor.id === reply.actorId)!;
         const executor = round.actorSnapshots.find(actor => actor.id === (reply.executorActorId ?? reply.actorId))!;
-        const allowed = sharedActorAllowedModels(owner, executor);
+        const allowed = useCatalogModels ? MODEL_OPTIONS : sharedActorAllowedModels(owner, executor);
         return round.sessionTarget ? allowed.filter(model => modelProvider(model) === modelProvider(round.sessionTarget?.model)) : allowed;
       };
-      const executionProfilePermitted = (requested: { model: string; effort?: string }, allowed: string[]) =>
+      const executionProfilePermitted = (requested: { model: string; effort?: string }, allowed: readonly string[]) =>
         allowed.includes(requested.model) && (!requested.effort || modelEfforts(requested.model).some(effort => effort === requested.effort));
       // A directive in the current message is strict. One inherited from a selected earlier round applies whenever it is
       // permitted; if not, it must not block the request, so Decision selects instead.
@@ -1287,7 +1376,6 @@ export class DomainActorService {
       const modelSelections = await Promise.all(executingClaims.map(async reply => {
         const owner = round.actorSnapshots.find(actor => actor.id === reply.actorId)!;
         const executor = round.actorSnapshots.find(actor => actor.id === (reply.executorActorId ?? reply.actorId))!;
-        const allowed = executionModelsFor(reply);
         const requested = requestedExecution.get(reply.actorId);
         if (requested) {
           const valid = executionProfilePermitted(requested, requestableModelsFor(reply));
@@ -1299,20 +1387,38 @@ export class DomainActorService {
           return valid;
         }
         if (reply.modelDecision) return Boolean(reply.model);
-        const initiatingProvider = modelProvider(actorInitiatingModel(round, reply.actorId));
-        const choicesWithinProvider = sharedActorAllowedModels(owner, executor).filter(model => modelProvider(model) === initiatingProvider);
+        const initiatingModel = actorInitiatingModel(round, reply.actorId) ?? DEFAULT_MODEL;
+        const initiatingProvider = modelProvider(initiatingModel);
+        const sharedAllowedModels = useCatalogModels ? MODEL_OPTIONS : sharedActorAllowedModels(owner, executor);
+        const choicesWithinProvider = sharedAllowedModels.filter(model => modelProvider(model) === initiatingProvider);
+        const allowed = actorExecutionModels(choicesWithinProvider, initiatingModel,
+          await this.agyQuotaGroupFor(workspaceId, initiatingModel, round.sessionTarget?.sessionId));
         const actorModel = !ownerLed && reply.modelSource === "actor" ? actorChosenModel(reply.proposedModel, choicesWithinProvider) : undefined;
-        const directModel = actorModel ?? (reply.modelSource !== "actor" ? actorChosenModel(executor.model, allowed) : undefined);
+        // A complete single-stakeholder claim skips inference with the claimant's own model choice, else the group chat's
+        // gear model when permitted. The executor's configured default says nothing about this workload, so it never does.
+        const configuredGearModel = actorInitiatingModel(round, reply.actorId);
+        const directModel = actorModel ?? (reply.modelSource !== "actor" && configuredGearModel
+          ? actorChosenModel(configuredGearModel, choicesWithinProvider) : undefined);
         if (directFullClaim && directModel) {
-          // No model/workflow inference for a complete single-stakeholder claim.
-          const model = directModel;
           await this.changeRound(workspaceId, round.id, leaseOwner, current => {
             const saved = current.replies.find(saved => saved.actorId === reply.actorId)!;
-            if (model) { saved.model = model; delete saved.error; }
-            else saved.error = "No permitted execution model; no work was dispatched.";
+            saved.model = directModel;
+            delete saved.error;
           });
-          return Boolean(model);
+          return true;
         }
+        const providerLabel = { agy: "Antigravity", claude: "Claude", codex: "Codex", kiro: "Kiro" }[initiatingProvider];
+        const permissionScope = owner.id === executor.id ? executor.name : `${owner.name} and ${executor.name}`;
+        const proposedModel = reply.modelSource === "actor" ? reply.proposedModel : executor.model;
+        const modelSelectionReason = !actorModel && proposedModel && !actorChosenModel(proposedModel, choicesWithinProvider)
+          ? `${reply.modelSource === "actor" ? "Claim proposal" : "Executor default"} ${proposedModel} is outside the permitted execution models for gear ${initiatingModel}.`
+          : undefined;
+        const noModelReason = choicesWithinProvider.length
+          ? `The ${providerLabel} gear (${initiatingModel}) has no supported routing tier among the models permitted for ${permissionScope}.`
+          : `The ${providerLabel} gear (${initiatingModel}) has no execution model permitted for ${permissionScope}.`;
+        const retryHint = round.sessionTarget ? "" : sharedAllowedModels.length
+          ? " Choose a gear with a permitted model, or explicitly request a permitted execution model in your message."
+          : " The owner and executor must share a permitted model before this request can run.";
         const audit = { workspaceId, roundId: round.id, workItemId: `${round.id}:claim:${reply.actorId}` };
         const result = actorModel ? await decide({ purpose: "model_select", audit,
           state: JSON.stringify({ userPrompt: round.userPrompt, canonicalUserMessages: messagesByActor.get(reply.actorId), allocation,
@@ -1322,7 +1428,9 @@ export class DomainActorService {
           state: JSON.stringify({ userPrompt: round.userPrompt, canonicalUserMessages: messagesByActor.get(reply.actorId), allocation,
             assignedScope: allocation?.assignments.filter(a => a.actorId === reply.actorId)
               ?? (round.coverageGap?.uncovered ? `Only the claimed scope: ${round.coverageGap.claimScope}` : "Entire canonical request, including any scope beyond a partial claim"),
-            claim: reply.text, preparedPrompt: ownerLed ? undefined : reply.preparedPrompt, proposedModel: ownerLed ? undefined : reply.proposedModel,
+            claim: reply.text, preparedPrompt: ownerLed ? undefined : reply.preparedPrompt,
+            proposedModel: !ownerLed && reply.modelSource === "actor" ? reply.proposedModel : undefined,
+            modelSelectionReason,
             ...(ownerLed ? { ownership: "Whole canonical request across all stakeholder domains; select a model for the combined workload, not any partial proposal.",
               stakeholderClaims: claims.map(claim => ({ actorId: claim.actorId, ...sharedClaim(claim), proposedModel: claim.proposedModel })) } : {}),
             owner: { id: owner.id, systemHeader: owner.memory.rolePrompt, roleSummary: owner.memory.roleSummary },
@@ -1333,19 +1441,19 @@ export class DomainActorService {
         }) : { ok: false as const, attempts: [] };
         const answer = result.ok ? result.answers.model : undefined;
         const decided = actorModel ?? (answer?.kind === "choice" && allowed.includes(answer.choice) ? answer.choice : undefined);
-        // A failed or invalid model Decision never blocks a valid claim: use the claimant's proposal, the executor's
-        // configured model, or else the strongest permitted model, so the work is never under-provisioned.
-        const fallbackModel = decided ? undefined
-          : (!ownerLed ? actorChosenModel(reply.proposedModel, allowed) : undefined) ?? actorChosenModel(executor.model, allowed) ?? allowed.at(-1);
+        // A failed or invalid model Decision never blocks a valid claim: use the strongest permitted model, so the work is
+        // never under-provisioned. An allowed claimant proposal was already final; the executor's default is not a workload choice.
+        const fallbackModel = decided ? undefined : allowed.at(-1);
         const selected = decided ?? fallbackModel;
         await this.changeRound(workspaceId, round.id, leaseOwner, current => {
           const saved = current.replies.find(saved => saved.actorId === reply.actorId)!;
           saved.modelDecision = result; saved.modelDecisionAudit = audit;
           saved.modelSource = actorModel ? "actor" : "decision";
+          if (modelSelectionReason) saved.modelSelectionReason = modelSelectionReason;
           (current.routingDecisions.models ??= {})[reply.actorId] = result;
           if (fallbackModel) saved.modelFallback = result.ok ? "invalid_choice" : "decision_failed";
           if (selected) { saved.model = selected; delete saved.error; }
-          else saved.error = "No permitted execution model; no work was dispatched.";
+          else saved.error = `${noModelReason} No work was dispatched.${retryHint}`;
         });
         return Boolean(selected);
       }));
@@ -1353,12 +1461,18 @@ export class DomainActorService {
       if (modelSelections.some(ok => !ok)) {
         await this.changeRound(workspaceId, round.id, leaseOwner, current => {
           current.status = "routing_failed"; current.error = current.replies.find(reply => reply.error?.startsWith("Requested execution profile"))?.error
-            ?? "No permitted execution model. Responses were retained and no work was dispatched. Allow a model for the claiming actor, then send a new request.";
+            ?? current.replies.find(reply => executingClaims.some(claim => claim.actorId === reply.actorId) && reply.error)?.error
+            ?? "No permitted execution model. Responses were retained and no work was dispatched.";
         });
         await this.recordReplies(workspaceId, round);
         return;
       }
       claims = eligible(round.replies);
+      const resolveClaimEffort = (claim: ActorReply, actorEffort: string) => actorTaskExecutionEffort(claim.model!, actorEffort, {
+        requestedEffort: requestedExecution.get(claim.actorId)?.effort,
+        proposedEffort: claim.proposedEffort,
+        workloadKind: directFullClaim && !claim.modelDecision ? claim.proposedWorkloadKind : actorWorkloadKind(claim.modelDecision)
+      });
       {
         // A session @mention always runs in its own session; it never continues another task session.
         if (!split && !ownerLed && this.deps.updateTask && !round.sessionTarget) {
@@ -1376,8 +1490,7 @@ export class DomainActorService {
             const targets = currentRoom.workItems.filter(work => work.dispatched && !work.cancelledAt && !work.parentWorkItemId && !work.delegatedTask && !work.sessionScope
               && !archivedSessionIds.has(work.taskSessionId)
               && work.ownerActorId === claimed.actorId && work.executorActorId === executorId
-              && actorAllowedModels(actorById(currentRoom, work.ownerActorId)).includes(claimed.model!)
-              && actorAllowedModels(actorById(currentRoom, work.executorActorId)).includes(claimed.model!)
+              && actorModelPermitted(currentRoom, { ...work, model: claimed.model!, groupChatModelSelection, handoffModelSelection })
               && [...context].some(id => currentRoom.rounds.some(prior => prior.id === id && (prior.workItemId === work.id || prior.workItemIds?.includes(work.id))))
               && (!round.taskBinding
                 || currentRoom.rounds.find(prior => prior.id === work.roundId)?.taskBinding?.cwd === round.taskBinding.cwd)
@@ -1399,8 +1512,7 @@ export class DomainActorService {
               // always dispatches. The Decision is retained for audit.
               const target = selectedTarget && answer?.kind === "choice" && answer.confidence >= FAST_TRACK_MIN_CONFIDENCE ? selectedTarget : undefined;
               round = await this.changeRound(workspaceId, round.id, leaseOwner, current => {
-                current.continuation = { decision, ...(!valid ? { newSessionFallback: decision.ok ? "invalid_choice" as const : "decision_failed" as const } : {}), ...(target ? { workItem: { ...clone(target), workflowAssessment: claimed.modelDecision && actorWorkflowAssessment(claimed.modelDecision), workflowDecisionSkipped: directFullClaim || !!requestedExecution.get(claimed.actorId), model: claimed.model!, executionEffort: actorTaskExecutionEffort(claimed.model!, currentRoom.actors.find(actor => actor.id === executorId)!.effort,
-                  { requestedEffort: requestedExecution.get(claimed.actorId)?.effort, proposedEffort: claimed.proposedEffort, workloadKind: actorWorkloadKind(claimed.modelDecision) }) },
+                current.continuation = { decision, ...(!valid ? { newSessionFallback: decision.ok ? "invalid_choice" as const : "decision_failed" as const } : {}), ...(target ? { workItem: { ...clone(target), groupChatModelSelection, handoffModelSelection, workflowAssessment: claimed.modelDecision && actorWorkflowAssessment(claimed.modelDecision), workflowDecisionSkipped: directFullClaim || !!requestedExecution.get(claimed.actorId), model: claimed.model!, executionEffort: resolveClaimEffort(claimed, currentRoom.actors.find(actor => actor.id === executorId)!.effort) },
                   userPrompt: actorExecutionMessage(round.userPrompt, { preparedPrompt: claimed.preparedPrompt, canonicalUserMessages: messagesByActor.get(claimed.actorId) }),
                   sourceNote: actorRoomSourceNote(currentRoom, round.id, claimed.actorId, [target.roundId, ...claimed.contextRoundIds ?? []]) } : {}) };
                 return clone(current);
@@ -1434,7 +1546,8 @@ export class DomainActorService {
             const workId = `actor_work_${randomUUID()}`;
             const existing = room.workItems.find(work => work.roundId === round.id && work.allocationId === assignment.id);
             if (existing) { ids.push(existing.id); if (assignment.id === hostAssignmentId) host = existing; continue; }
-            const native = host && actorNativeProvider(claimed.model!) === actorNativeProvider(host.model) ? host : undefined;
+            const provider = actorNativeProvider(claimed.model!);
+            const native = host && !actorNativeHostUnsupported(provider) && provider === actorNativeProvider(host.model) ? host : undefined;
             // A session @mention's host (or sole) assignment runs as a turn of the mentioning session.
             const target = !native && !host ? current.sessionTarget : undefined;
             const sessionId = native?.taskSessionId ?? target?.sessionId ?? `tx_${randomUUID()}`;
@@ -1457,14 +1570,15 @@ export class DomainActorService {
                 ? `No other actor claimed the work outside your partial claim. Execute ONLY your claimed scope below; do not expand it. Report the remaining requested work as unpicked in your result.\n\nClaimed scope: ${current.coverageGap.claimScope}\n\n${claimed.preparedPrompt}`
                 : `You are the only claiming actor. Execute the ENTIRE canonical request, including requirements outside your partial claim. Do not stop after the originally claimed portion.\n\n${claimed.preparedPrompt}`;
             const work: ActorWorkItem = { id: workId, roundId: round.id, ownerActorId: claimed.actorId, executorActorId: claimed.executorActorId ?? claimed.actorId,
+              ...(groupChatModelSelection ? { groupChatModelSelection } : {}),
+              ...(handoffModelSelection ? { handoffModelSelection } : {}),
               allocationId: assignment.id, requirementIds: assignment.requirementIds, preparedPrompt,
               ...(ownerLed ? { ownerLed: true } : { ...(peerClaims.length ? { ownerLed: true } : {}), ...(claimed.title ? { title: claimed.title } : {}) }),
               ...(directFullClaim || requestedExecution.get(claimed.actorId) ? { workflowDecisionSkipped: true } : {}),
               workflowAssessment: claimed.modelDecision && actorWorkflowAssessment(claimed.modelDecision),
               ...(allocation ? { delegatedTask: actorAllocationBrief(allocation, assignment, messages) } : {}),
               canonicalUserMessages: messagesByActor.get(claimed.actorId),
-              model: claimed.model!, executionEffort: actorTaskExecutionEffort(claimed.model!, round.actorSnapshots.find(actor => actor.id === (claimed.executorActorId ?? claimed.actorId))!.effort,
-                { requestedEffort: requestedExecution.get(claimed.actorId)?.effort, proposedEffort: claimed.proposedEffort, workloadKind: actorWorkloadKind(claimed.modelDecision) }),
+              model: claimed.model!, executionEffort: resolveClaimEffort(claimed, round.actorSnapshots.find(actor => actor.id === (claimed.executorActorId ?? claimed.actorId))!.effort),
               dispatchKey: workId, taskSessionId: sessionId, taskTurnId: turnId,
               // Pick owner hands the whole session to its claimant; a mention binds only its own turns.
               ...(sessionId === current.sessionTarget?.sessionId ? current.sessionTarget.takeover ? { sessionTakeover: true as const } : { sessionScope: "turn" as const } : {}),
@@ -1486,6 +1600,10 @@ export class DomainActorService {
    * Decision runs: the session's actor hosts one turn and each mentioned actor is its native sub-agent. */
   private async submitHostedMention(input: SubmitActorRequest, taskBinding: ActorTaskBinding | undefined) {
     const target = input.sessionTarget!;
+    const unsupportedHost = actorNativeHostUnsupported(actorNativeProvider(target.model));
+    if (unsupportedHost) {
+      throw new Error(`${unsupportedHost} does not support @mentioning other actors as native sub-agents inside an actor task session yet. Mention them from Group Chat, an ordinary session, or ask this actor to hand off with mode "session".`);
+    }
     const named = [...new Set(input.namedActorIds ?? [])];
     const roundId = await this.store.change(input.workspaceId, room => {
       const existing = room.rounds.find(round => round.requestId === input.requestId);
@@ -1592,9 +1710,11 @@ export class DomainActorService {
     const owner = request.ownerSnapshot!;
     const executor = request.executorSnapshot!;
     const initiatingRound = (await this.getRoom(input.workspaceId)).rounds.find(round => round.id === reservation.work.roundId);
-    const initiatingModel = actorInitiatingModel(initiatingRound, owner.id);
+    const initiatingModel = initiatingRound?.replies.some(reply => reply.executionProviderFallback)
+      ? request.model : actorInitiatingModel(initiatingRound, owner.id);
     const sharedAllowedModels = sharedActorAllowedModels(owner, executor);
-    const allowed = actorExecutionModels(sharedAllowedModels, initiatingModel);
+    const allowed = actorExecutionModels(sharedAllowedModels, initiatingModel,
+      await this.agyQuotaGroupFor(input.workspaceId, initiatingModel, initiatingRound?.sessionTarget?.sessionId));
     const audit = { workspaceId: input.workspaceId, roundId: reservation.work.roundId, workItemId: `${reservation.work.id}:assignment:${input.requestId}` };
     // The assigning actor's explicit allowed model is final; Decision selects only as a fallback.
     const actorModel = actorChosenModel(request.proposedModel, sharedAllowedModels.filter(model => modelProvider(model) === modelProvider(initiatingModel)));
@@ -1645,6 +1765,8 @@ export class DomainActorService {
       }
       saved.status = "assigned"; saved.model = model;
       work.executorActorId = executor.id; work.model = model;
+      delete work.groupChatModelSelection;
+      delete work.handoffModelSelection;
       work.executionEffort = actorTaskExecutionEffort(model, executor.effort, { workloadKind: actorWorkloadKind(result) });
       work.workflowAssessment = actorWorkflowAssessment(result);
       delete work.pickedUpAt;
@@ -1666,6 +1788,7 @@ export class DomainActorService {
   async delegateParallel(input: { workspaceId: string; workItemId: string; sourceActorId: string; sourceSessionId: string;
     /** The calling turn: the host starts a hosted handoff's sub-agent in place in this turn. */
     sourceTurnId?: string;
+    sourceTurnModel?: string | null;
     priorUserPrompts?: string[]; currentUserPrompt?: string; currentTurnUserMessages?: string[]; requestId: string; tasks: Array<{ executorActorId: string; task: string }>; kind?: "handoff";
     mode?: "hosted" | "session" }) {
     const handoff = input.kind === "handoff";
@@ -1695,9 +1818,9 @@ export class DomainActorService {
           // The host is the caller's launched task in this session. A Composer @mention host qualifies too:
           // dispatch makes the queued follow-up turn its active turn, so that turn binds it and defines the child.
           if (work.taskSessionId !== input.sourceSessionId || !work.dispatched || work.cancelledAt) throw new Error(HOSTED_HANDOFF_UNAVAILABLE);
-          const provider = actorNativeProvider(work.model);
-          if (!actorExecutionModels(sharedActorAllowedModels(source, executors[0]), work.model).length)
-            throw new Error(`${executors[0].name} has no allowed ${provider === "claude" ? "Claude" : "Codex"} model (shared with ${source.name}) to run as a sub-agent of this ${work.model} session. Retry with mode "session" for a separate task, or propose the follow-up to the user.`);
+          const provider = actorNativeProvider(input.sourceTurnModel ?? work.model);
+          if (actorNativeHostUnsupported(provider)) throw new Error(`${actorNativeHostUnsupported(provider)} does not support Threadex native handoff agents. Use mode "session" for a separate task.`);
+          if (provider !== actorNativeProvider(work.model)) throw new Error(HOSTED_HANDOFF_UNAVAILABLE);
         }
         const named = actorTaskUserNamedActorIds(room, work);
         request = { requestId: input.requestId, sourceActorId: source.id, sourceSessionId: input.sourceSessionId,
@@ -1718,9 +1841,26 @@ export class DomainActorService {
     if (reservation.acquired) {
       const { request } = reservation;
       const initiatingRound = (await this.getRoom(input.workspaceId)).rounds.find(round => round.id === reservation.roundId);
-      // A hosted child shares its host session's provider; other work follows the initiating prompt's provider group.
-      const providerModel = request.hosted ? reservation.hostModel : actorInitiatingModel(initiatingRound, request.sourceSnapshot.id);
-      const allowed = request.executorSnapshots.map(executor => actorExecutionModels(sharedActorAllowedModels(request.sourceSnapshot, executor), providerModel));
+      // Hosted children and tasks routed away from their reply gear continue in the actual execution provider.
+      const inheritedProviderModel = request.hosted || initiatingRound?.replies.some(reply => reply.executionProviderFallback)
+        ? reservation.hostModel : actorInitiatingModel(initiatingRound, request.sourceSnapshot.id);
+      const providerModel = handoff ? input.sourceTurnModel ?? inheritedProviderModel : inheritedProviderModel;
+      const requestedExecution = handoff ? actorRequestedExecution(request.userMessages) : undefined;
+      const requestedModelError = requestedExecution && (
+        !MODEL_OPTIONS.includes(requestedExecution.model)
+          || requestedExecution.effort && !modelEfforts(requestedExecution.model).some(effort => effort === requestedExecution.effort)
+          ? `Requested handoff profile ${requestedExecution.model}${requestedExecution.effort ? ` ${requestedExecution.effort}` : ""} is unsupported.`
+          : request.hosted && modelProvider(requestedExecution.model) !== modelProvider(providerModel)
+            ? 'The requested model uses another provider. Use mode "session" for a separate task.'
+            : undefined);
+      const agyQuotaGroup = await this.agyQuotaGroupFor(input.workspaceId, providerModel, initiatingRound?.sessionTarget?.sessionId);
+      const handoffCeilingModel = handoff ? input.sourceTurnModel ?? reservation.hostModel : undefined;
+      const allowed = request.executorSnapshots.map(executor => {
+        if (requestedExecution) return requestedModelError ? [] : [requestedExecution.model];
+        const modelPool = handoff ? [...MODEL_OPTIONS] : sharedActorAllowedModels(request.sourceSnapshot, executor);
+        return actorExecutionModels(modelPool, providerModel, agyQuotaGroup,
+          handoffCeilingModel ? { ceilingModel: handoffCeilingModel } : undefined);
+      });
       try {
         const decision = allowed.every(models => models.length) ? await this.deps.decide({ purpose: "model_select",
           audit: { workspaceId: input.workspaceId, roundId: reservation.roundId, workItemId: `${input.workItemId}:parallel:${input.requestId}` },
@@ -1750,13 +1890,12 @@ export class DomainActorService {
             return answer?.kind === "choice" && options.includes(answer.choice) ? answer.choice : null;
           });
           if (!saved.userNamedExecutors && (authorization?.kind !== "choice" || authorization.choice !== "allow") || models.some((model, i) => !model
-            || !actorAllowedModels(actorById(room, saved.sourceActorId)).includes(model)
-            || !actorAllowedModels(actorById(room, saved.tasks[i].executorActorId)).includes(model))) {
-            // Name the actual cause: a scope denial needs the user's request, a model failure needs a retry or actor settings.
+            || !actorModelPermitted(room, { model, ownerActorId: saved.sourceActorId, executorActorId: saved.tasks[i].executorActorId,
+              handoffModelSelection: handoff ? true : undefined }))) {
             const denied = authorization?.kind === "choice" && authorization.choice === "deny";
             saved.status = "failed"; saved.error = saved.kind === "handoff"
               ? denied ? "Handoff was not authorized: Decision judged the follow-up outside the user's own messages; no work was created. Propose it to the user in your final response, or report a blocker with requiresApproval."
-                : "Handoff model selection failed (Decision unavailable or no model both actors allow); no work was created. Retry the same request later, or report a blocker."
+                : `${requestedModelError ?? "Handoff model selection failed (Decision unavailable or returned no valid model)."} No work was created.`
               : denied ? "Parallel delegation was not authorized; no child work was created."
                 : "Parallel delegation model selection failed (Decision unavailable or no model the actors allow); no child work was created."; return;
           }
@@ -1778,12 +1917,13 @@ export class DomainActorService {
                 nativeAgent: { name: actorNativeAgentName("handoff", id), provider: actorNativeProvider(parent.model) } }
               : { taskSessionId: `tx_${randomUUID()}`, taskTurnId: randomUUID() };
             room.workItems.push({ id, roundId: parent.roundId, parentWorkItemId: parent.id, delegatedTask: task.task, preparedPrompt: task.task,
-              ...(saved.kind === "handoff" ? { handoff: { sourceActorId: saved.sourceActorId, sourceSessionId: saved.sourceSessionId } } : {}),
+              ...(saved.kind === "handoff" ? { handoffModelSelection: true, handoff: { sourceActorId: saved.sourceActorId, sourceSessionId: saved.sourceSessionId } } : {}),
               ...(parent.preparedPrompt ? { parentPreparedPrompt: parent.preparedPrompt } : {}),
               canonicalUserMessages: clone(saved.userMessages),
               workflowAssessment: actorWorkflowAssessment(decision, `workflow_${i}`),
               ownerActorId: saved.sourceActorId, executorActorId: task.executorActorId, model: models[i]!,
-              executionEffort: actorTaskExecutionEffort(models[i]!, saved.executorSnapshots[i].effort, { workloadKind: actorWorkloadKind(decision, `workload_kind_${i}`) }),
+              executionEffort: actorTaskExecutionEffort(models[i]!, saved.executorSnapshots[i].effort, {
+                requestedEffort: requestedExecution?.effort, workloadKind: actorWorkloadKind(decision, `workload_kind_${i}`) }),
               dispatchKey: id, ...execution, status: saved.inPlaceTurnId ? "assigned" : "claimed",
               dispatchError: null, dispatched: Boolean(saved.inPlaceTurnId), dispatchLease: null, executionRevision: 0, executionHistory: [], assignmentRequests: [], created: now, updated: now });
             return id;
@@ -1813,8 +1953,8 @@ export class DomainActorService {
   }
 
   /**
-   * Hands one follow-up to an actor of another workspace. The caller has already verified that one of the user's own messages
-   * in this task names the target. The work becomes an individual round of the target workspace's room, so that workspace's
+   * Hands one follow-up to an actor of another workspace. Any existing workspace is reachable; the handoff is judged like one
+   * within a workspace and the user need not name the destination. The work becomes an individual round of the target workspace's room, so that workspace's
    * Decision, session-reuse rules, project, cwd, approval and sandbox apply; nothing of the source binding is inherited.
    * The round's prompt preserves the relevant user messages verbatim. The source actor's task is untrusted context.
    */
@@ -1867,13 +2007,13 @@ export class DomainActorService {
           sourceActor: { id: reservation.source.id, name: reservation.source.name },
           crossWorkspace: { sourceWorkspaceId: input.workspaceId, targetWorkspaceId: targetWorkspace.id, targetWorkspaceName: targetWorkspace.name },
           tasks: [{ executorActorId: targetActor.id, actorName: targetActor.name, task: input.task }] }),
-        authorizationQuestion: { ...HANDOFF_AUTHORIZATION_QUESTION, instructions: `${HANDOFF_AUTHORIZATION_QUESTION.instructions} The target actor belongs to another workspace (crossWorkspace): allow when the user's own messages in this task (userMessages, including earlier ones and later corrections or confirmations) ask for this work in that workspace or by that actor. Only each message's text is the user's words. Its optional question describes what they answered. An actor's question or task description alone does not establish authorization. Consider all messages for authorization even if only a subset has evidence questions. The applicable evidence must cover the whole proposed follow-up.` }
+        authorizationQuestion: { ...HANDOFF_AUTHORIZATION_QUESTION, instructions: `${HANDOFF_AUTHORIZATION_QUESTION.instructions} The target actor belongs to another workspace (crossWorkspace). Judge it exactly as a handoff within one workspace: the destination workspace needs no separate user permission and the user need not name it or the target actor. Only each message's text is the user's words. Its optional question describes what they answered. Consider all messages for authorization even if only a subset has evidence questions.` }
       });
-      const { decision, forwardedUserMessages = [] } = selection;
+      const { decision } = selection;
+      // With no message selected as specific evidence, the target receives all of the user's messages of this task.
+      const forwardedUserMessages = selection.forwardedUserMessages?.length ? selection.forwardedUserMessages : messages.map(message => message.text);
       let rejectionReason = selection.rejectionReason;
-      if (!rejectionReason && !forwardedUserMessages.some(text => userMessageNamesWorkspace(text, targetWorkspace) || userMessageNamesActor(text, targetActor))) {
-        rejectionReason = "Decision did not identify user instructions naming the destination for this work";
-      } else if (!rejectionReason && forwardedUserMessages.join("\n\n").length > 100_000) {
+      if (!rejectionReason && forwardedUserMessages.join("\n\n").length > 100_000) {
         rejectionReason = "the selected user instructions exceed the target prompt limit";
       }
       record = await this.store.change(input.workspaceId, room => {
@@ -1954,7 +2094,7 @@ export class DomainActorService {
       if (blockedBy.length) { work.blockedBy = blockedBy; work.updated = new Date(this.now()).toISOString(); syncDependencyBlocker(room, work, work.updated); return null; }
       if (work.blockedBy) { delete work.blockedBy; syncDependencyBlocker(room, work, new Date(this.now()).toISOString()); }
       const executor = actorById(room, work.executorActorId);
-      if (!actorAllowedModels(executor).includes(work.model) || !actorAllowedModels(actorById(room, work.ownerActorId)).includes(work.model)) {
+      if (!actorModelPermitted(room, work)) {
         work.status = "failed"; work.dispatchError = "Owner or executor model permission changed before dispatch. Work remains unpicked; restore permissions before retrying this request.";
         return null;
       }
@@ -1980,10 +2120,12 @@ export class DomainActorService {
     });
     if (!reservation) return;
     const { work, owner, executor, round } = reservation;
+    const latestUserPrompt = work.canonicalUserMessages?.filter(message => message.trim()).at(-1) ?? round.userPrompt;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const result = await Promise.race([this.deps.startTask({ workspaceId, workItem: work, owner, executor, userPrompt: round.userPrompt, approvalPolicy: round.approvalPolicy,
+      const result = await Promise.race([this.deps.startTask({ workspaceId, workItem: work, owner, executor, userPrompt: latestUserPrompt, approvalPolicy: round.approvalPolicy,
         attachments: round.attachments, taskBinding: round.taskBinding,
+        ...(work.allocationId === "side-chat-thread" && round.sessionOrigin?.sourceSessionId ? { parentSessionId: round.sessionOrigin.sourceSessionId } : {}),
         advisories: [...(work.delegatedTask ? [{ actorId: owner.id, text: work.handoff
           ? `Follow-up handed off by ${owner.name} from session ${work.handoff.sourceSessionId} after its task; inspect that session for detail when needed: ${work.delegatedTask}`
           : `Your assigned portion of the user's request: ${work.delegatedTask}`, untrusted: true as const }] : []),
@@ -2014,6 +2156,147 @@ export class DomainActorService {
         current.dispatchLease = null;
       });
     } finally { if (timer) clearTimeout(timer); }
+  }
+
+  /**
+   * Binds a fork of an actor task session to the source session's actor, owner and executor, so the fork's turns run as
+   * that actor and the fork appears among its sessions. Ordinary sessions and @mention turns (turn-scoped bindings) leave
+   * the fork unbound. Idempotent per fork session; the fork work is never dispatched and joins no round assignment.
+   */
+  async inheritForkedSessionActor(input: { workspaceId: string; sourceSessionId: string; forkSessionId: string; forkTurnId?: string | null }) {
+    const created = await this.store.change(input.workspaceId, room => {
+      const existing = actorSessionWork(room, input.forkSessionId);
+      if (existing) return null;
+      const source = actorSessionWork(room, input.sourceSessionId);
+      if (!source || source.cancelledAt) return null;
+      const execution = source.taskSessionId === input.sourceSessionId
+        ? source : source.executionHistory.find(entry => entry.taskSessionId === input.sourceSessionId)!;
+      const now = new Date(this.now()).toISOString();
+      const id = `actor_work_${randomUUID()}`;
+      const work: ActorWorkItem = { id, roundId: source.roundId, ownerActorId: source.ownerActorId, executorActorId: execution.executorActorId,
+        model: execution.model,
+        ...(source.groupChatModelSelection ? { groupChatModelSelection: true as const } : {}),
+        ...(source.handoffModelSelection ? { handoffModelSelection: true as const } : {}),
+        ...(source.executionEffort ? { executionEffort: source.executionEffort } : {}),
+        ...(source.ownerLed ? { ownerLed: true } : {}),
+        ...(source.workflowAssessment ? { workflowAssessment: source.workflowAssessment } : {}),
+        ...(source.requirementIds ? { requirementIds: [...source.requirementIds] } : {}),
+        ...(source.preparedPrompt ? { preparedPrompt: source.preparedPrompt } : {}),
+        ...(source.parentPreparedPrompt ? { parentPreparedPrompt: source.parentPreparedPrompt } : {}),
+        ...(source.delegatedTask ? { delegatedTask: source.delegatedTask } : {}),
+        ...(source.canonicalUserMessages ? { canonicalUserMessages: [...source.canonicalUserMessages] } : {}),
+        dispatchKey: id, taskSessionId: input.forkSessionId, taskTurnId: input.forkTurnId ?? randomUUID(),
+        // The fork flow owns the session: reassignment keeps it and dispatch never creates or replaces it.
+        sessionTakeover: true, forkedFrom: { workItemId: source.id, sessionId: input.sourceSessionId },
+        // A turn fork holds only completed history until the user prompts it; a Context Fork starts its first turn now.
+        status: input.forkTurnId ? "assigned" : "completed",
+        dispatchError: null, dispatched: true, dispatchLease: null, executionRevision: 0, executionHistory: [], assignmentRequests: [], created: now, updated: now };
+      room.workItems.push(work);
+      return work;
+    });
+    if (created) await this.deps.notify?.(input.workspaceId);
+    return created;
+  }
+
+  /** Creates and immediately dispatches a new actor-bound thread opened from Side Chat for one specified actor. */
+  async createSideChatActorThread(input: {
+    workspaceId: string;
+    actorId: string;
+    roundRequestId: string;
+    userPrompt: string;
+    preparedPrompt: string;
+    title?: string;
+    model: string;
+    effort: string;
+    taskBinding: ActorTaskBinding;
+    sessionOrigin: NonNullable<ActorRound["sessionOrigin"]>;
+  }): Promise<{ round: ActorRound; work: ActorWorkItem; actor: DomainActor }> {
+    const reserved = await this.store.change(input.workspaceId, room => {
+      const existing = room.rounds.find(round => round.requestId === input.roundRequestId);
+      if (existing) {
+        const existingWork = room.workItems.find(item => item.roundId === existing.id);
+        if (!existingWork
+          || existing.namedActorIds.length !== 1
+          || existing.namedActorIds[0] !== input.actorId
+          || existing.userPrompt !== input.userPrompt
+          || existingWork.model !== input.model
+          || existingWork.executionEffort !== input.effort
+          || (existingWork.title ?? undefined) !== (input.title ?? undefined)) {
+          throw new Error("Side-chat thread requestId was reused with different input.");
+        }
+        const actor = room.actors.find(candidate => candidate.id === input.actorId)
+          ?? existing.actorSnapshots.find(candidate => candidate.id === input.actorId);
+        if (!actor) throw new Error(`Actor not found: ${input.actorId}`);
+        return { round: clone(existing), work: clone(existingWork), actor: clone(actor), created: false };
+      }
+      const actor = actorById(room, input.actorId);
+      const now = new Date(this.now()).toISOString();
+      const roundId = `actor_round_${randomUUID()}`;
+      const workId = `actor_work_${randomUUID()}`;
+      const sessionId = `tx_${randomUUID()}`;
+      const turnId = randomUUID();
+      const round: ActorRound = {
+        id: roundId,
+        requestId: input.roundRequestId,
+        userPrompt: input.userPrompt,
+        namedActorIds: [actor.id],
+        sessionOrigin: clone(input.sessionOrigin),
+        taskBinding: clone(input.taskBinding),
+        candidateSnapshots: [{ actorId: actor.id, memoryVersion: actor.memory.version, actor: clone(actor) }],
+        actorSnapshots: clone(room.actors),
+        contextRoundIds: [],
+        stakeholderIds: [actor.id],
+        replies: [],
+        routingDecisions: {},
+        policies: { shPick: clone(this.deps.policy("sh_pick")), claimTiebreak: clone(this.deps.policy("claim_tiebreak")) },
+        ownerActorId: actor.id,
+        workItemId: workId,
+        workItemIds: [workId],
+        status: "awaiting_pickup",
+        error: null,
+        created: now,
+        deadline: now,
+        lease: null
+      };
+      const work: ActorWorkItem = {
+        id: workId,
+        roundId,
+        ownerActorId: actor.id,
+        executorActorId: actor.id,
+        allocationId: "side-chat-thread",
+        preparedPrompt: input.preparedPrompt,
+        ...(input.title ? { title: input.title } : {}),
+        canonicalUserMessages: [input.userPrompt],
+        model: input.model,
+        executionEffort: input.effort,
+        dispatchKey: workId,
+        taskSessionId: sessionId,
+        taskTurnId: turnId,
+        status: "claimed",
+        dispatchError: null,
+        dispatched: false,
+        dispatchLease: null,
+        executionRevision: 0,
+        executionHistory: [],
+        assignmentRequests: [],
+        created: now,
+        updated: now
+      };
+      room.rounds.push(round);
+      room.workItems.push(work);
+      return { round: clone(round), work: clone(work), actor: clone(actor), created: true };
+    });
+    if (!reserved.work.dispatched) {
+      await this.dispatch(input.workspaceId, reserved.work.id);
+    }
+    const latestRoom = await this.getRoom(input.workspaceId);
+    const latestRound = latestRoom.rounds.find(round => round.id === reserved.round.id) ?? reserved.round;
+    const latestWork = latestRoom.workItems.find(work => work.id === reserved.work.id) ?? reserved.work;
+    if (latestWork.dispatchError) {
+      throw new Error(latestWork.dispatchError);
+    }
+    if (reserved.created) await this.deps.notify?.(input.workspaceId);
+    return { round: latestRound, work: latestWork, actor: reserved.actor };
   }
 
   /** Records a signed-in user's follow-up prompt as the answer to decisions whose native question ended unanswered. */
@@ -2521,7 +2804,8 @@ export class DomainActorService {
         case "attempting": case "succeeded": case "failed": recordActorBlockerAttempt(room, blocker, input.action, input.actorId, at, text); break;
         case "unresolvable": declareActorBlockerUnresolvable(room, blocker, input.actorId, at, text ?? ""); break;
         case "resolved": if (!closeActorBlocker(room, blocker, "resolved", input.actorId, at, text)) throw new Error("Blocker is already closed."); break;
-        default: throw new Error("Choose a blocker action: needs_user, propose, attempting, succeeded, failed, unresolvable or resolved.");
+        case "dismiss": dismissActorBlockerAsNotBlocker(room, blocker, input.actorId, at, text); break;
+        default: throw new Error("Choose a blocker action: needs_user, propose, attempting, succeeded, failed, unresolvable, resolved or dismiss.");
       }
       return clone(blocker);
     });

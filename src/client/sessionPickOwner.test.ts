@@ -4,7 +4,7 @@ import { ApiError } from "./apiClient";
 import { pickOwnerButtonState, pickOwnerErrorMessage, pickOwnerSuccessMessage, type PickOwnerStatus } from "./sessionPickOwner";
 
 const status = (patch: Partial<PickOwnerStatus> = {}): PickOwnerStatus =>
-  ({ eligible: true, reason: null, projectId: "p1", projectName: "Alpha", actorCount: 2, pending: null, ...patch });
+  ({ workspaceId: "ws", eligible: true, reason: null, projectId: "p1", projectName: "Alpha", actorCount: 2, pending: null, ...patch });
 
 test("shows the button when the session can be handed to project actors", () => {
   assert.deepEqual(pickOwnerButtonState(status()), { kind: "ready", label: "Group follow-up", disabled: false });

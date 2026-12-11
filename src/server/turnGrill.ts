@@ -1,6 +1,8 @@
-import { DEFAULT_MODEL, REVIEW_MODEL, isClaudeModel } from "../modelCatalog";
+import { DEFAULT_MODEL, REVIEW_MODEL, isAgyModel, isClaudeModel, isKiroModel, type ModelProvider } from "../modelCatalog";
 import { IsolatedLunaRunner } from "./isolatedLunaRunner";
 import { runClaudeOneShot } from "./claudeOneShot";
+import { runAgyOneShot } from "./agyOneShot";
+import { runKiroOneShot } from "./kiroOneShot";
 import type { HelperModels } from "./helperModelSettings";
 import { buildCodexReference } from "../codexReference";
 import { buildSideChatSessionInspectorConfig } from "./sessionQuestion";
@@ -151,7 +153,7 @@ export function turnGrillEffort(longTurn: boolean) {
 }
 
 export async function grillTurn(codexHome: string, prompt: string, session: SessionRecord, serverUrl: string, _totalTurns: number, turnId: string, longTurn: boolean,
-  options: { model?: string; claudeConfigDir?: string | null; onEvent?: (provider: "codex" | "claude", event: unknown) => void } = {}) {
+  options: { model?: string; claudeConfigDir?: string | null; agyConfigDir?: string | null; kiroConfigDir?: string | null; onEvent?: (provider: ModelProvider, event: unknown) => void } = {}) {
   const model = options.model ?? turnGrillModel(longTurn);
   const cliConfig = buildTurnGrillInspectorConfig(session, serverUrl, turnId);
   const reasoningEffort = turnGrillEffort(longTurn);
@@ -168,6 +170,21 @@ export async function grillTurn(codexHome: string, prompt: string, session: Sess
       builtinTools: workspaceTools,
       inspectorCli: cliConfig,
       allowedTools: workspaceTools
+    });
+    if (!result.responseText.trim()) throw new Error("Griller returned no follow-up questions.");
+    return result;
+  }
+  if (isAgyModel(model) || isKiroModel(model)) {
+    const kiro = isKiroModel(model);
+    const result = await (kiro ? runKiroOneShot : runAgyOneShot)({
+      model,
+      prompt,
+      systemPrompt: `${TURN_GRILL_INSTRUCTIONS}\n\n${TURN_GRILL_LANGUAGE_INSTRUCTIONS}`,
+      reasoningEffort,
+      configDir: kiro ? options.kiroConfigDir : options.agyConfigDir,
+      ...(options.onEvent ? { onEvent: (event: unknown) => options.onEvent!(kiro ? "kiro" : "agy", event) } : {}),
+      ...(longTurn ? { cwd: session.cwd, allowReadTools: true } : {}),
+      inspectorCli: cliConfig
     });
     if (!result.responseText.trim()) throw new Error("Griller returned no follow-up questions.");
     return result;

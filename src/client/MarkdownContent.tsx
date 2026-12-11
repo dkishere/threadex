@@ -20,12 +20,16 @@ import remarkGfm from "remark-gfm";
 import { Check, Copy, Download, ExternalLink, FileText, MessageSquare, X } from "lucide-react";
 import { isHtmlFilePath, workspaceHtmlPreviewUrl } from "./markdownUrls";
 import { CODEX_FOLLOWUP_EVENT, remarkCodexFileCitation, remarkCodexFollowup } from "./codexFollowup";
+import { remarkVisualize } from "./remarkVisualize";
 import { UrlTagIcon } from "./UrlTagIcon";
 import { createLinkPreview, isStandaloneApp } from "./linkPreview";
-import { isJsonFilePath, isMarkdownFilePath, resolveWorkspaceMarkdownUrl, threadexNavigationUrl, transformMarkdownUrl, workspaceFileDownloadUrl, workspaceFilePreviewUrl, workspaceFileReferenceFromUrl, workspaceImagePreviewName, type WorkspaceFilePreviewContext } from "./markdownUrls";
+import { isJsonFilePath, isMarkdownFilePath, resolveWorkspaceMarkdownUrl, threadexNavigationUrl, transformMarkdownUrl, workspaceFileDownloadUrl, workspaceFilePreviewUrl, workspaceFileReferenceFromUrl, workspaceFileUrl, workspaceImagePreviewName, type WorkspaceFilePreviewContext } from "./markdownUrls";
 import { advanceMarkdownChunks, type MarkdownChunks } from "./markdownChunks";
 import type { ArchivePreview } from "../archivePreview";
 import { ArchiveFileTree } from "./ArchiveFileTree";
+import { parseReviewReport } from "./reviewReport";
+import { ReviewFindingsPanel } from "./ReviewFindingsPanel";
+import { parseReviewLocation } from "./reviewLocation";
 
 const MonacoTextEditor = lazy(async () => {
   const module = await import("./MonacoDiffEditor");
@@ -44,15 +48,22 @@ const markdownComponents: Components = {
     }}>{children}</button>;
   },
   a: ({ node: _node, ...props }) => <MarkdownLink {...props} />,
+  div: ({ node, ...props }) => {
+    const path = node?.properties.dataVisualizePath;
+    const title = node?.properties.dataVisualizeTitle;
+    return typeof path === "string" && typeof title === "string"
+      ? <VisualizationPreview path={path} title={title} wide={node?.properties.dataVisualizeMode === "wide"} />
+      : <div {...props} />;
+  },
   code: ({ className, children, node: _node, ...props }) => {
     const language = /language-([\w-]+)/.exec(className ?? "")?.[1];
     if (language === "mermaid") return <MermaidBlock source={String(children).replace(/\n$/, "")} />;
     return <code className={className} {...props}>{children}</code>;
   },
-  pre: ({ children }) => findMermaidChild(children) ?? <CodeBlock>{children}</CodeBlock>,
+  pre: ({ children }) => findMermaidChild(children) ?? <MarkdownCodeBlock>{children}</MarkdownCodeBlock>,
   img: ({ node: _node, ...props }) => <MarkdownImage {...props} />
 };
-const markdownPlugins = [remarkGfm, remarkCodexFollowup, remarkCodexFileCitation];
+const markdownPlugins = [remarkGfm, remarkCodexFollowup, remarkCodexFileCitation, remarkVisualize];
 
 export const MarkdownContent = memo(function MarkdownContent({ children, className, id, sourcePath }: { children: string; className?: string; id?: string; sourcePath?: string }) {
   const previous = useRef<MarkdownChunks | null>(null);
@@ -85,6 +96,21 @@ function copyTextFallback(text: string) {
   } finally {
     textarea.remove();
   }
+}
+
+function MarkdownCodeBlock({ children }: { children: ReactNode }) {
+  if (isValidElement<{ className?: string; children?: ReactNode }>(children)
+    && (!children.props.className || children.props.className.toLowerCase() === "language-json") && typeof children.props.children === "string"
+    && children.props.children.includes('"threadex-review.v1"')) {
+    try {
+      const value = parseReviewReport(JSON.parse(children.props.children));
+      if (value) return <>
+        <ReviewFindingsPanel key={value.target} report={value} />
+        <details><summary>Original JSON</summary><CodeBlock>{children}</CodeBlock></details>
+      </>;
+    } catch { /* Incomplete streaming output remains readable as code. */ }
+  }
+  return <CodeBlock>{children}</CodeBlock>;
 }
 
 function CodeBlock({ children }: { children: ReactNode }) {
@@ -301,6 +327,18 @@ function HtmlPreviewLink({ path, context }: { path: string; context: WorkspaceFi
   </>;
 }
 
+function VisualizationPreview({ path, title, wide }: { path: string; title: string; wide: boolean }) {
+  const context = useContext(MarkdownWorkspaceContext) ?? workspaceFilePreviewContextFromPage();
+  return <iframe
+    className={`markdown-visualization${wide ? " markdown-visualization-wide" : ""}`}
+    src={workspaceHtmlPreviewUrl(path, context)}
+    title={title}
+    sandbox="allow-scripts"
+    loading="lazy"
+    referrerPolicy="no-referrer"
+  />;
+}
+
 function WorkspaceImagePopup({ name, src, onClose }: { name: string; src: string; onClose: () => void }) {
   const [originalSize, setOriginalSize] = useState(false);
   useEffect(() => {
@@ -358,24 +396,53 @@ function WorkspaceImagePopup({ name, src, onClose }: { name: string; src: string
   );
 }
 
-function WorkspaceFilePopup({ path, line, context, onClose }: { path: string; line?: number; context: WorkspaceFilePreviewContext; onClose: () => void }) {
+export function ReviewLocationLink({ location, target }: { location: string; target: string }) {
+  const context = useContext(MarkdownWorkspaceContext) ?? workspaceFilePreviewContextFromPage();
+  const [selectedRange, setSelectedRange] = useState<{ start?: number; end?: number } | null>(null);
+  const reference = parseReviewLocation(location, target);
+  if (!reference) return <code>{location}</code>;
+  const ranges = reference.ranges.length ? reference.ranges : [{ start: undefined, end: undefined, label: "" }];
+  return <>{ranges.map((range, index) => <Fragment key={index}>
+    {index > 0 && ", "}
+    <button type="button" aria-haspopup="dialog" className="review-location-link" onClick={() => setSelectedRange(range)}>
+      <code>{index === 0 && reference.label}{index === 0 && range.label && ":"}{range.label}</code>
+    </button>
+  </Fragment>)}
+    {selectedRange && <WorkspaceFilePopup path={reference.path} line={selectedRange.start} endLine={selectedRange.end}
+      context={context} reviewSource={reference} onClose={() => setSelectedRange(null)} />}
+  </>;
+}
+
+function WorkspaceFilePopup({ path, line, endLine, context, reviewSource, onClose }: {
+  path: string; line?: number; endLine?: number; context: WorkspaceFilePreviewContext;
+  reviewSource?: { repository?: string; revision?: string }; onClose: () => void;
+}) {
   const [content, setContent] = useState<string | null>(null);
   const [archive, setArchive] = useState<ArchivePreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileName = path.split(/[\\/]/).filter(Boolean).at(-1) || path;
-  const isMarkdownFile = isMarkdownFilePath(path);
-  const isJsonFile = isJsonFilePath(path);
+  const isMarkdownFile = !reviewSource && isMarkdownFilePath(path);
+  const isJsonFile = !reviewSource && isJsonFilePath(path);
+  const isMp4File = !reviewSource && /\.mp4$/i.test(path);
+  const originalFileUrl = !reviewSource && (isMp4File || /\.zip$/i.test(path)) ? workspaceFileUrl(path, context) : null;
+  const { repository, revision } = reviewSource ?? {};
+  const popupRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
+    if (isMp4File) return;
     const controller = new AbortController();
     setContent(null);
     setArchive(null);
     setError(null);
-    void fetch(workspaceFilePreviewUrl(path, context), { signal: controller.signal })
+    const previewUrl = new URL(workspaceFilePreviewUrl(path, context), window.location.origin);
+    if (repository) previewUrl.searchParams.set("repository", repository);
+    if (revision) previewUrl.searchParams.set("revision", revision);
+    void fetch(previewUrl, { signal: controller.signal })
       .then(async (response) => {
-        const payload = await response.json().catch(() => null) as { exists?: boolean; text?: string; archive?: ArchivePreview; error?: string } | null;
+        const payload = await response.json().catch(() => null) as { exists?: boolean; text?: string; archive?: ArchivePreview; error?: string; revision?: string } | null;
         if (!response.ok) throw new Error(payload?.error || "Could not load this file.");
         if (!payload?.exists) throw new Error("File not found.");
+        if (revision && payload.revision !== revision) throw new Error("The reviewed revision could not be verified.");
         return payload;
       })
       .then((payload) => {
@@ -388,20 +455,20 @@ function WorkspaceFilePopup({ path, line, context, onClose }: { path: string; li
         if (!controller.signal.aborted) setError(loadError instanceof Error ? loadError.message : "Could not load this file.");
       });
     return () => controller.abort();
-  }, [context.sessionId, context.workspaceId, path]);
+  }, [context.sessionId, context.workspaceId, isMp4File, path, repository, revision]);
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape" && Array.from(document.querySelectorAll(".workspace-file-popup")).at(-1) === popupRef.current) onClose();
     };
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [onClose]);
 
   const downloadFile = () => {
-    if (/\.zip$/i.test(path)) {
+    if (originalFileUrl) {
       const anchor = document.createElement("a");
-      anchor.href = workspaceFileDownloadUrl(workspaceFilePreviewUrl(path, context).replace("/file-preview?", "/file?"));
+      anchor.href = workspaceFileDownloadUrl(originalFileUrl);
       anchor.download = fileName;
       anchor.click();
       return;
@@ -418,20 +485,20 @@ function WorkspaceFilePopup({ path, line, context, onClose }: { path: string; li
 
   return createPortal(
     <div className="file-diff-backdrop" role="presentation" onMouseDown={onClose}>
-      <section className="file-diff-popup workspace-file-popup" role="dialog" aria-modal="true" aria-label={`File preview for ${fileName}`} onMouseDown={(event) => event.stopPropagation()}>
+      <section ref={popupRef} className="file-diff-popup workspace-file-popup" role="dialog" aria-modal="true" aria-label={`File preview for ${fileName}`} onMouseDown={(event) => event.stopPropagation()}>
         <header className="file-diff-header">
           <div className="file-diff-title">
             <FileText aria-hidden="true" />
             <div>
               <strong>{fileName}</strong>
-              <code title={path}>{path}{line ? `:${line}` : ""}</code>
+              <code title={path}>{reviewSource && `${repository ? repository + " · " : ""}${revision || "Working copy"} · `}{path}{line ? `:${line}` : ""}{endLine && endLine !== line ? `-${endLine}` : ""}</code>
             </div>
           </div>
           <div className="workspace-file-actions">
-            {isHtmlFilePath(path) && (
+            {!reviewSource && isHtmlFilePath(path) && (
               <HtmlPreviewLink path={path} context={context} />
             )}
-            <button className="icon-button" type="button" onClick={downloadFile} disabled={content === null && !/\.zip$/i.test(path)} aria-label={`Download ${fileName}`} title={`Download ${fileName}`}>
+            <button className="icon-button" type="button" onClick={downloadFile} disabled={content === null && !originalFileUrl} aria-label={`Download ${fileName}`} title={`Download ${fileName}`}>
               <Download aria-hidden="true" />
             </button>
             <button className="icon-button" type="button" onClick={onClose} aria-label="Close file preview">
@@ -440,10 +507,10 @@ function WorkspaceFilePopup({ path, line, context, onClose }: { path: string; li
           </div>
         </header>
         <div className={isMarkdownFile ? "workspace-file-content workspace-markdown-file-content" : isJsonFile ? "workspace-file-content workspace-json-file-content" : "workspace-file-content"}>
-          {error ? <p className="workspace-file-state">{error}</p> : content === null ? <p className="workspace-file-state">Loading file…</p> : (
+          {isMp4File && originalFileUrl ? <WorkspaceVideoPreview key={originalFileUrl} src={originalFileUrl} fileName={fileName} /> : error ? <p className="workspace-file-state">{error}</p> : content === null ? <p className="workspace-file-state">Loading file…</p> : (
             archive ? <ArchiveFileTree archive={archive} /> : isMarkdownFile ? <MarkdownContent className="workspace-file-markdown" sourcePath={path} children={content} /> : isJsonFile ? <JsonFileViewer content={content} /> : (
               <Suspense fallback={<p className="workspace-file-state">Loading editor…</p>}>
-                <MonacoTextEditor value={content} filePath={path} line={line} />
+                <MonacoTextEditor value={content} filePath={path} line={line} endLine={endLine} />
               </Suspense>
             )
           )}
@@ -451,6 +518,20 @@ function WorkspaceFilePopup({ path, line, context, onClose }: { path: string; li
       </section>
     </div>,
     document.body
+  );
+}
+
+function WorkspaceVideoPreview({ src, fileName }: { src: string; fileName: string }) {
+  const [playbackFailed, setPlaybackFailed] = useState(false);
+
+  if (playbackFailed) {
+    return <p className="workspace-file-state" role="status">This video couldn’t be played. You can still download the file.</p>;
+  }
+
+  return (
+    <video className="workspace-file-video" src={src} aria-label={fileName} controls playsInline preload="metadata" onError={() => setPlaybackFailed(true)}>
+      Your browser does not support video playback. You can still download the file.
+    </video>
   );
 }
 
@@ -464,7 +545,10 @@ type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string
 
 export function JsonFileViewer({ content }: { content: string }) {
   try {
-    return <div className="workspace-file-json" aria-label="JSON file preview"><JsonTreeNode value={JSON.parse(content) as JsonValue} depth={0} /></div>;
+    const value: JsonValue = JSON.parse(content);
+    const report = parseReviewReport(value);
+    if (report) return <ReviewFindingsPanel key={report.target} report={report} />;
+    return <div className="workspace-file-json" aria-label="JSON file preview"><JsonTreeNode value={value} depth={0} /></div>;
   } catch {
     return (
       <div className="workspace-file-json workspace-file-json-invalid" role="note">

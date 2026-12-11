@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -77,7 +77,7 @@ export class DiscussionJobs {
     if (!owner && Date.now() - Date.parse(job.created) < 30_000) return { status: "running" };
     return { status: "error", error: "Discussion worker exited before saving its result. Retry the unfinished work." };
   }
-  start(job: DiscussionJob) {
+  start(job: DiscussionJob, prepare?: (directory: string) => void) {
     const path = this.path(job.sessionId, job.id);
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     try { mkdirSync(path, { mode: 0o700 }); }
@@ -90,7 +90,13 @@ export class DiscussionJobs {
       }
       return existing;
     }
-    writeJobJson(resolve(path, "job.json"), job);
+    try {
+      prepare?.(path);
+      writeJobJson(resolve(path, "job.json"), job);
+    } catch (error) {
+      rmSync(path, { recursive: true, force: true });
+      throw error;
+    }
     const log = openSync(resolve(path, "worker.log"), "a", 0o600);
     try {
       const child = spawn(process.execPath, ["--import", fileURLToPath(new URL("../../node_modules/tsx/dist/loader.mjs", import.meta.url)), this.worker, path], {

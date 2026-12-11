@@ -4,6 +4,7 @@ import test from "node:test";
 import { emptyActorRoom, type ActorRoom } from "../domainActors";
 import type { SessionDbConnection } from "./sessionDb";
 import { SessionStore } from "./sessionStore";
+import { DomainActorStore } from "./domainActorStore";
 
 function connectionOf(store: SessionStore) {
   return (store as unknown as { connectionPromise: Promise<SessionDbConnection> }).connectionPromise;
@@ -16,6 +17,24 @@ const actor = (id: string, rolling: string) => ({ id, workspaceId: "default", ro
   created: "2026-01-01", updated: "2026-01-01" });
 const round = (id: string, snapshot: ReturnType<typeof actor>) => ({ id, requestId: `request-${id}`, status: "assigned", userPrompt: `prompt ${id}`,
   actorSnapshots: [snapshot], candidateSnapshots: [{ actorId: snapshot.id, memoryVersion: 1, actor: snapshot }], replies: [], stakeholderIds: [] });
+
+test("concurrent actor roster loads across stores provision one default project actor", async () => {
+  if (process.env.SESSION_PG_SCHEMA) throw new Error("Requires an isolated generated schema; unset SESSION_PG_SCHEMA.");
+  const path = `/private/tmp/actor-room-storage-${randomUUID()}`;
+  const first = new SessionStore(path), second = new SessionStore(path);
+  try {
+    await Promise.all([first.ready(), second.ready()]);
+    const stores = [new DomainActorStore(first), new DomainActorStore(second)];
+    const emptyRosters = await Promise.all(stores.map(store => store.getRoom("default")));
+    const projects = [{ id: "backend", name: "Backend" }];
+    const [firstRoster, secondRoster] = await Promise.all(stores.map((store, index) => store.ensureProjectActors(emptyRosters[index], projects)));
+    assert.deepEqual(firstRoster.actors, secondRoster.actors);
+    assert.equal(firstRoster.actors.length, 1);
+    assert.equal(firstRoster.actors[0].name, "Backend project actor");
+    assert.deepEqual(firstRoster.actors[0].projectIds, ["backend"]);
+    assert.equal((await first.getDomainActorRoom("default")).revision, 1);
+  } finally { await Promise.all([first.close(), second.close()]); }
+});
 
 test("an inline legacy room moves rounds into rows losslessly and stores repeated snapshots once", async () => {
   if (process.env.SESSION_PG_SCHEMA) throw new Error("Requires an isolated generated schema; unset SESSION_PG_SCHEMA.");

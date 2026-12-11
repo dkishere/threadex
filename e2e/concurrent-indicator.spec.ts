@@ -1,0 +1,40 @@
+import { test, expect } from "@playwright/test";
+
+test("running workers update the indicator and session changes clear it", async ({ page }) => {
+  await page.clock.install();
+  let statuses = ["queued", "idle"];
+  await page.route("**/api/concurrent/sessions/*", route => {
+    const second = route.request().url().endsWith("/second");
+    const activity = { main: { status: "running" }, c1: { status: second ? "idle" : statuses[0] }, c2: { status: second ? "idle" : statuses[1] } };
+    return route.fulfill({ json: { group: { id: "group", mainSessionId: "first", members: [{ localId: "main", task: "" }, { localId: "c1", task: "First" }, { localId: "c2", task: "Second" }], activity, messages: [], conflicts: [], results: [] } } });
+  });
+  await page.goto("/e2e/support/concurrent-indicator.html");
+  await page.clock.runFor(100);
+  const trigger = page.getByRole("button", { name: "Concurrent", exact: true });
+  const indicator = trigger.locator(".concurrent-running-indicator");
+  await expect(trigger.locator(".concurrent-count")).toHaveText("1");
+  await expect(indicator).toHaveCount(0);
+  await page.setViewportSize({ width: 375, height: 700 });
+  const widthBeforeRunning = await trigger.evaluate(element => element.getBoundingClientRect().width);
+  statuses = ["running", "running"];
+  await page.clock.runFor(15001);
+  await expect(indicator).toBeVisible();
+  expect(await trigger.evaluate(element => element.getBoundingClientRect().width)).toBe(widthBeforeRunning);
+  await expect(trigger).toHaveAccessibleDescription("Concurrent worker running");
+  statuses = ["idle", "running"];
+  await page.clock.runFor(15001);
+  await expect(trigger.locator(".concurrent-count")).toHaveText("1");
+  await expect(indicator).toBeVisible();
+  statuses = ["idle", "idle"];
+  await page.clock.runFor(15001);
+  await expect(indicator).toHaveCount(0);
+  statuses = ["running", "idle"];
+  await page.clock.runFor(15001);
+  await expect(indicator).toBeVisible();
+  await page.getByRole("button", { name: "Switch session" }).click();
+  await expect(indicator).toHaveCount(0);
+  await trigger.click();
+  await expect(page.getByRole("dialog", { name: "Concurrent sessions" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+});

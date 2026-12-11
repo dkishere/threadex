@@ -4,16 +4,10 @@ Threadex can run a session turn on Claude instead of Codex. Pick **Claude Opus 5
 
 ## Setup
 
-1. Install the SDK in this repository (it is loaded only when a Claude model is used):
-
-   ```sh
-   npm install @anthropic-ai/claude-agent-sdk
-   ```
+1. Run `npm install` in the Threadex repository to install its dependencies, including the Claude Agent SDK. Threadex loads the SDK when a Claude model is used.
 
 2. Add a Claude account: open the account menu in the header, find the **Claude** section and choose **Add**. Threadex runs `claude auth login` for that account and shows the login link (and the Terminal command, if the browser does not open). Claude Code must be installed (`claude` on `PATH`, or set `THREADEX_CLAUDE_PATH`).
    Without any Claude account, Claude models use this computer's default Claude login.
-
-3. Restart the Threadex server.
 
 ## Claude accounts
 

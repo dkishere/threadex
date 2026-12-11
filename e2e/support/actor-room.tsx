@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { useState } from "react";
 import { ActorRoomPanel } from "../../src/client/ActorRoomPanel";
+import { SessionPickOwnerButton } from "../../src/client/SessionPickOwnerButton";
 import { useActorRoom } from "../../src/client/actorRoomState";
 import { WorkspaceManagerView } from "../../src/client/WorkspaceManagerPanel";
 import { App } from "../../src/client/App";
@@ -23,10 +24,12 @@ function ActorFixture() {
   // An actor view shares the full room; a group chat reads its own server-partitioned `room?chat=`.
   const roomState = useActorRoom(workspaceId, { enabled: !!actorId });
   const chatKey = new URLSearchParams(location.search).get("chat") ?? undefined;
+  const followUpSessionId = new URLSearchParams(location.search).get("followUpSessionId");
   return <div className="app responsive-layout" data-left-open="false" data-middle-open="false">
   <WorkspaceManagerView className="chat" data-session-tab="dashboard">
     <header className="content-header"><h1>Workspace manager</h1></header>
     {new URLSearchParams(location.search).has("project-test") && <button onClick={() => setWorkspaceId("other-workspace")}>Switch workspace</button>}
+    {followUpSessionId && <SessionPickOwnerButton sessionId={followUpSessionId} sessionTitle="Existing session" />}
     <ActorRoomPanel workspaceId={workspaceId} roomState={actorId ? roomState : undefined} chatKey={chatKey} actor={roomState.room?.actors.find(actor => actor.id === actorId)} onOpenSession={id => { document.body.dataset.openedSession = id; }} />
   </WorkspaceManagerView>
 </div>;

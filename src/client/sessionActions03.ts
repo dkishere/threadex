@@ -50,16 +50,29 @@ export async function switchAccount(ctx, accountId) {
     
 }
 
+function createResetIdempotencyKey() {
+    if (typeof globalThis.crypto?.randomUUID === "function") {
+        return globalThis.crypto.randomUUID();
+    }
+    return `reset-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export async function resetAccountRateLimit(ctx, account) {
-    const { accountIdentityLabel, accountResetCredits, applyAccountPayload, earliestExpiringResetCredit, resetOutcomeLabel, resettingAccountId, setResettingAccountId, setStatus, showToast } = ctx;
+    const { accountIdentityLabel, accountResetCredits, applyAccountPayload, earliestExpiringResetCredit, resetOutcomeLabel, resettingAccountId, setAccountResetFeedback, setConfirmingResetAccountId, setResettingAccountId, setStatus, showToast } = ctx;
         const resetCredits = accountResetCredits(account);
         if (resetCredits.availableCount <= 0 || resettingAccountId) {
             return;
         }
-        if (!window.confirm(`Use one reset for ${accountIdentityLabel(account)}?`)) {
-            return;
-        }
         const credit = earliestExpiringResetCredit(resetCredits.credits);
+        setConfirmingResetAccountId?.(null);
+        setAccountResetFeedback?.((current) => {
+            if (!current || !(account.id in current)) {
+                return current;
+            }
+            const next = { ...current };
+            delete next[account.id];
+            return next;
+        });
         setResettingAccountId(account.id);
         setStatus(`Resetting ${accountIdentityLabel(account)}`);
         try {
@@ -69,7 +82,7 @@ export async function resetAccountRateLimit(ctx, account) {
                 body: JSON.stringify({
                     accountId: account.id,
                     creditId: credit?.id,
-                    idempotencyKey: crypto.randomUUID()
+                    idempotencyKey: createResetIdempotencyKey()
                 })
             });
             const payload = (await response.json().catch(() => null));
@@ -79,13 +92,22 @@ export async function resetAccountRateLimit(ctx, account) {
             if (payload)
                 applyAccountPayload(payload);
             const outcomeLabel = resetOutcomeLabel(payload?.outcome);
+            const tone = payload?.outcome === "reset" ? "success" : "info";
+            setAccountResetFeedback?.((current) => ({
+                ...current,
+                [account.id]: { tone, message: outcomeLabel }
+            }));
             setStatus(outcomeLabel);
-            showToast(outcomeLabel);
+            showToast(outcomeLabel, tone === "success" ? 3000 : 4500);
         }
         catch (error) {
             const message = error instanceof Error ? error.message : "Reset failed";
+            setAccountResetFeedback?.((current) => ({
+                ...current,
+                [account.id]: { tone: "error", message }
+            }));
             setStatus(`Reset failed: ${message}`);
-            showToast(`Reset failed: ${message}`);
+            showToast(`Reset failed: ${message}`, 5000);
         }
         finally {
             setResettingAccountId(null);
@@ -283,7 +305,7 @@ export function beginAccountRelogin(ctx, account) {
 }
 
 export function applyAccountPayload(ctx, payload) {
-    const { setAccountList, setActiveAccount, setUseLoadBalanceInWorkspace, setWorkspaceAccountIds, setWorkspaceAccountList } = ctx;
+    const { setAccountList, setActiveAccount, setRunningAccountIds, setUseLoadBalanceInWorkspace, setWorkspaceAccountIds, setWorkspaceAccountList } = ctx;
         if (Array.isArray(payload.accounts)) {
             setAccountList(sortAccountsByLoadBalanceParticipation(payload.accounts, payload.workspaceAccountIds));
         }
@@ -292,6 +314,9 @@ export function applyAccountPayload(ctx, payload) {
         }
         if (Array.isArray(payload.workspaceAccountIds)) {
             setWorkspaceAccountIds(payload.workspaceAccountIds);
+        }
+        if (Array.isArray(payload.runningAccountIds) && setRunningAccountIds) {
+            setRunningAccountIds(payload.runningAccountIds);
         }
         if ("activeAccount" in payload) {
             setActiveAccount(payload.activeAccount ?? null);
@@ -739,7 +764,7 @@ export async function deleteAccount(ctx, account) {
 }
 
 export async function switchSession(ctx, record, options = {}) {
-    const { applyComposerDraftState, applySelectedSessionSnapshot, bumpViewKey, clearTodoPanelState, currentComposerDraft, displaySessionTitle, executionMode, explicitNewSessionRef, forcePlanNextPrompt, forkNextPrompt, input, isCurrentViewKey, isLikelyBackendDisconnect, messages, noteBackendDisconnect, noteBackendRequestSucceeded, parentSessionTodo, reconnectRunner, replaceComposerDraftForSession, scheduleLoadSessions, sessionIdRef, sessionTodo, setMessages, setParentSessionTodo, setSessionTodo, setStatus, setSwitchingSessionTitle, stickToMessageBottomRef, updateNavigationUrl, viewKeyRef } = ctx;
+    const { applyComposerDraftState, applySelectedSessionSnapshot, bumpViewKey, clearTodoPanelState, currentComposerDraft, displaySessionTitle, executionMode, explicitNewSessionRef, forcePlanNextPrompt, forkNextPrompt, input, isCurrentViewKey, isLikelyBackendDisconnect, messages, noteBackendDisconnect, noteBackendRequestSucceeded, parentSessionTodo, reconnectRunner, replaceComposerDraftForSession, scheduleLoadSessions, sessionIdRef, sessionTodo, setIsBootstrapped, setMessages, setParentSessionTodo, setSessionTodo, setStatus, setSwitchingSessionTitle, stickToMessageBottomRef, updateNavigationUrl, viewKeyRef } = ctx;
         bumpViewKey();
         const viewKey = viewKeyRef.current;
         const previousExplicitNewSession = explicitNewSessionRef.current;
@@ -772,6 +797,9 @@ export async function switchSession(ctx, record, options = {}) {
             const switchedSession = payload.session ?? record;
             const runningTurn = (payload.turns ?? []).find((turn) => turn.status === "running");
             applySelectedSessionSnapshot({ ...payload, session: switchedSession });
+            // A session opened from a group chat can supersede the startup snapshot
+            // after workspace data is loaded. The successful switch finishes startup.
+            setIsBootstrapped?.(true);
             setSwitchingSessionTitle(null);
             if (options.history !== "none") {
                 updateNavigationUrl({ workspaceId: switchedSession.workspaceId, sessionId: switchedSession.id }, options.history === "replace" ? "replace" : "push");

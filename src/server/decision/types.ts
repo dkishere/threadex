@@ -1,4 +1,4 @@
-export type BackendId = "jev" | "openai" | "llm" | "fake";
+export type BackendId = "jev" | "google" | "openai" | "llm" | "fake";
 export type DecisionKind = "predicate" | "choice" | "score";
 export type DecisionQuestion =
   | { id: string; kind: "predicate"; instructions: string }

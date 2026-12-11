@@ -1,5 +1,5 @@
 import { GitPullRequestCreateArrow, X, ArrowUpRight, Pause, Play, Send, Users } from "lucide-react";
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 import { SessionHeaderTarget } from "./sessionHeaderTarget";
 import { createPortal } from "react-dom";
 import type { CollaborationView } from "../collaboration";
@@ -21,9 +21,12 @@ export function ConcurrentPanel({ sessionId, sourceTurnId, refreshToken, onGroup
   onClose: () => void; onOpen: (id: string) => void;
 }) {
   const [anchor, setAnchor] = useState<Element | null>(null);
+  const runningStatusId = useId();
   const headerTarget = useContext(SessionHeaderTarget);
   const [open, setOpen] = useState(false);
-  const [group, setGroup] = useState<CollaborationView | null>(null);
+  const [groupState, setGroupState] = useState<{ sessionId: string; group: CollaborationView | null } | null>(null);
+  const group = groupState?.sessionId === sessionId ? groupState.group : null;
+  const setGroup = (nextGroup: CollaborationView | null) => setGroupState({ sessionId, group: nextGroup });
   const [task, setTask] = useState("");
   const [target, setTarget] = useState("");
   const [busy, setBusy] = useState(false);
@@ -77,14 +80,17 @@ export function ConcurrentPanel({ sessionId, sourceTurnId, refreshToken, onGroup
   const workers = group?.members.filter(member => member.localId !== "main") ?? [];
   const recipients = workers.filter(member => group && !isCollaborationMemberEnded(group, member.localId));
   const activeCount = workers.filter(member => ["running", "queued", "waiting"].includes(group?.activity[member.localId]?.status ?? "")).length;
+  const hasRunningWorker = workers.some(member => group?.activity[member.localId]?.status === "running");
   const uncertain = group?.messages.filter(message => message.state === "uncertain") ?? [];
   if (!anchor) return null;
   return createPortal(<div className="concurrent-widget" ref={root}>
-    <button ref={trigger} type="button" className="concurrent-trigger" aria-label="Concurrent" aria-haspopup="dialog" aria-expanded={open}
+    <button ref={trigger} type="button" className="concurrent-trigger" aria-label="Concurrent" aria-describedby={hasRunningWorker ? runningStatusId : undefined} aria-haspopup="dialog" aria-expanded={open}
       data-active={sourceTurnId || activeCount ? "true" : undefined} onClick={() => setOpen(value => !value)}>
       <GitPullRequestCreateArrow aria-hidden="true" /><span>Concurrent</span>
       {workers.length > 0 && <span className="concurrent-count">{activeCount || workers.length}</span>}
+      {hasRunningWorker && <span className="concurrent-running-indicator" aria-hidden="true">▶</span>}
     </button>
+    <span id={runningStatusId} className="concurrent-running-status" role="status">{hasRunningWorker ? "Concurrent worker running" : ""}</span>
     {open && <section className="concurrent-panel" role="dialog" aria-label="Concurrent sessions">
       <header className="concurrent-heading"><div><strong>Concurrent</strong><span>{activeCount ? `${activeCount} working` : workers.length ? `${workers.length} workers · All settled` : "Work together in this session"}</span></div>
         <button className="concurrent-icon-button" type="button" onClick={() => setOpen(false)} aria-label="Close Concurrent"><X /></button></header>

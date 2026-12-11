@@ -9,11 +9,16 @@
     const receiverAttribute = "data-local-browser-bridge-context-receiver";
     const injectionEvent = "local-browser-bridge:inject-context";
     const injectionResultEvent = "local-browser-bridge:inject-context-result";
+    // Tells a page that this extension is installed and the page itself is served
+    // from this computer, so local-only conveniences (such as revealing a file in
+    // Finder) can be offered. It is a UI hint, not a security boundary: servers
+    // must still verify that requests come from loopback.
+    const loopbackPageAttribute = "data-local-browser-bridge-loopback-page";
+    const loopbackHostnames = new Set(["localhost", "127.0.0.1", "[::1]"]);
     let active = true;
     let menuHost;
     let highlightHost;
     let highlightedElement;
-    let selectionShield;
     const menuInteractionEvents = [
         "auxclick",
         "click",
@@ -37,12 +42,17 @@
         contentGlobal.__localBrowserBridgeContent?.dispose();
     }
     catch { /* A reloaded extension invalidates the previous runtime object. */ }
-    for (const stale of document.querySelectorAll("[data-local-browser-bridge-menu],[data-local-browser-bridge-highlight],[data-codex-browser-bridge-menu]"))
+    for (const stale of document.querySelectorAll("[data-local-browser-bridge-menu],[data-local-browser-bridge-highlight],[data-local-browser-bridge-selection],[data-codex-browser-bridge-menu]"))
         stale.remove();
     const controller = { dispose };
     contentGlobal.__localBrowserBridgeContent = controller;
+    markLoopbackPage();
     chrome.runtime.onMessage.addListener(onExtensionMessage);
     void initialize();
+    function markLoopbackPage() {
+        if (window === window.top && loopbackHostnames.has(location.hostname))
+            document.documentElement.setAttribute(loopbackPageAttribute, "1");
+    }
     function dispose() {
         if (!active)
             return;
@@ -54,10 +64,9 @@
         document.removeEventListener("contextmenu", onContextMenu, { capture: true });
         document.removeEventListener("pointerdown", onPointerDown, { capture: true });
         document.removeEventListener("keydown", onKeyDown, { capture: true });
-        document.removeEventListener("keyup", onSelectionKeyUp, { capture: true });
-        window.removeEventListener("blur", removeSelectionShield);
-        removeSelectionShield();
         closeMenu();
+        if (window === window.top)
+            document.documentElement.removeAttribute(loopbackPageAttribute);
         if (contentGlobal.__localBrowserBridgeContent === controller)
             delete contentGlobal.__localBrowserBridgeContent;
     }
@@ -98,14 +107,12 @@
     }
     async function initialize() {
         try {
-            const initial = await send({ type: "pageInjectionConfig" });
-            if (!active || !initial.enabled)
+            const enabled = await send({ type: "pageSelectionAvailable" });
+            if (!active || !enabled)
                 return;
             document.addEventListener("contextmenu", onContextMenu, { capture: true });
             document.addEventListener("pointerdown", onPointerDown, { capture: true });
             document.addEventListener("keydown", onKeyDown, { capture: true });
-            document.addEventListener("keyup", onSelectionKeyUp, { capture: true });
-            window.addEventListener("blur", removeSelectionShield);
         }
         catch {
             // Extension reloads and service-worker wakeups are retried by the next injection.
@@ -121,8 +128,9 @@
             return;
         event.preventDefault();
         event.stopImmediatePropagation();
-        const element = selectionShield ? selectionTarget(event.clientX, event.clientY) : event.target instanceof Element ? event.target : document.documentElement;
-        removeSelectionShield();
+        // Let Chrome route the gesture to the document under the pointer before
+        // looking for disabled controls within that document.
+        const element = selectionTarget(event.clientX, event.clientY);
         void captureAndShowContextMenu(event.clientX, event.clientY, element);
     }
     async function captureAndShowContextMenu(x, y, element) {
@@ -138,8 +146,6 @@
             await showContextMenu(x, y, element.isConnected ? element : document.documentElement, screenshot);
     }
     function onPointerDown(event) {
-        if (event.button !== 2)
-            removeSelectionShield();
         if (event.shiftKey && event.button === 2 && !menuHost?.contains(event.target)) {
             // Stop the host page from turning a Shift+right-click gesture into a text
             // selection or another page-owned pointer interaction before contextmenu.
@@ -157,29 +163,13 @@
         // stop their events before they bubble into the page UI.
     }
     function onKeyDown(event) {
-        if (event.key === "Shift" && !menuHost && !selectionShield) {
-            selectionShield = document.createElement("div");
-            selectionShield.setAttribute("data-local-browser-bridge-selection", "1");
-            selectionShield.style.cssText = "all:initial;position:fixed;inset:0;z-index:2147483647;background:transparent;pointer-events:auto";
-            document.documentElement.append(selectionShield);
-        }
         if (!menuHost || event.key !== "Escape")
             return;
         event.preventDefault();
         event.stopImmediatePropagation();
         closeMenu();
     }
-    function removeSelectionShield() {
-        selectionShield?.remove();
-        selectionShield = undefined;
-    }
-    function onSelectionKeyUp(event) {
-        if (event.key === "Shift")
-            removeSelectionShield();
-    }
     function selectionTarget(x, y) {
-        if (selectionShield)
-            selectionShield.style.pointerEvents = "none";
         const hit = document.elementFromPoint(x, y) ?? document.documentElement;
         // Disabled controls often opt out of hit testing. Only consider controls
         // beneath the hit's ancestry, so unrelated overlapping UI cannot win.
@@ -212,7 +202,7 @@
             const capturedContext = await captureContext(config, element, screenshot);
             const context = await send({ type: "enrichPageContext", context: capturedContext });
             const shadow = menuHost?.shadowRoot;
-            if (!shadow)
+            if (!shadow || menuHost !== loading)
                 return;
             shadow.replaceChildren(menuStyle());
             const panel = document.createElement("section");
@@ -269,10 +259,13 @@
             positionMenu(menuHost, x, y, element);
         }
         catch (error) {
+            if (menuHost !== loading)
+                return;
             const shadow = loading.shadowRoot;
             if (shadow) {
                 shadow.replaceChildren(menuStyle());
                 shadow.append(createStatus(errorMessage(error)));
+                positionMenu(loading, x, y, element);
             }
         }
     }
@@ -302,12 +295,13 @@
             innerText: summarizeElementInnerText(element)
         };
         const pageValues = pageValuesForUrl(location.href, config.mappings);
-        const contextKey = screenshot?.key ?? `${contextKeyPrefix}${config.tabId}:${crypto.randomUUID()}`;
+        const contextKey = screenshot?.key ?? `${contextKeyPrefix}${config.tabId}:${generateContextUuid()}`;
         const snapshot = {
             kind: "browser-bridge-context-snapshot",
             capturedAt,
             tabId: config.tabId,
             url: location.href,
+            ...config.frame,
             title: document.title,
             selector,
             selectedText: (getSelection()?.toString().trim() || "").slice(0, 20_000),
@@ -320,6 +314,7 @@
             capturedAt,
             tabId: config.tabId,
             url: location.href,
+            ...config.frame,
             title: document.title,
             selector,
             element: elementMetadata,
@@ -409,7 +404,22 @@
     function createMenu(x, y, element) {
         const host = document.createElement("div");
         host.dataset.localBrowserBridgeMenu = "1";
-        Object.assign(host.style, { all: "initial", position: "fixed", zIndex: "2147483647", left: `${x}px`, top: `${y}px` });
+        Object.assign(host.style, {
+            all: "initial",
+            position: "fixed",
+            display: "block",
+            boxSizing: "border-box",
+            margin: "0",
+            padding: "0",
+            border: "0",
+            right: "auto",
+            bottom: "auto",
+            overflow: "visible",
+            background: "transparent",
+            zIndex: "2147483647",
+            left: `${x}px`,
+            top: `${y}px`
+        });
         const shadow = host.attachShadow({ mode: "open" });
         shadow.append(menuStyle());
         for (const eventName of menuInteractionEvents) {
@@ -419,43 +429,147 @@
         // Keep the retargeted shadow host inside the selected element's dialog so
         // that transfer is allowed before the textarea can receive focusin.
         const dialog = element.closest('dialog, [role="dialog"], [role="alertdialog"]');
-        if (dialog) {
-            // A top-layer popover retains DOM ancestry for the focus trap while escaping
-            // the dialog's transforms and clipping. Positioning stays viewport-relative.
+        const container = dialog ?? document.documentElement;
+        if ("popover" in host && typeof host.showPopover === "function") {
+            // A top-layer popover retains DOM ancestry for focus traps while escaping
+            // ancestor transforms, filters, clipping, and stacking contexts.
             host.popover = "manual";
-            dialog.append(host);
-            host.showPopover();
+            container.append(host);
+            try {
+                host.showPopover();
+            }
+            catch {
+                // Fallback to fixed positioning when top-layer popover cannot open.
+            }
         }
         else {
-            document.documentElement.append(host);
+            container.append(host);
         }
         menuHost = host;
+        addEventListener("resize", clampOpenMenuToViewport);
+        window.visualViewport?.addEventListener("resize", clampOpenMenuToViewport);
+        window.visualViewport?.addEventListener("scroll", clampOpenMenuToViewport);
         return host;
+    }
+    function windowViewportBounds(win) {
+        const vv = win.visualViewport;
+        if (vv && Number.isFinite(vv.width) && vv.width > 0 && Number.isFinite(vv.height) && vv.height > 0) {
+            const left = Number.isFinite(vv.offsetLeft) ? vv.offsetLeft : 0;
+            const top = Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0;
+            return { left, top, right: left + vv.width, bottom: top + vv.height, width: vv.width, height: vv.height };
+        }
+        const docWidth = win.document?.documentElement?.clientWidth ?? 0;
+        const docHeight = win.document?.documentElement?.clientHeight ?? 0;
+        const fallbackWidth = Number.isFinite(win.innerWidth) && win.innerWidth > 0 ? win.innerWidth : 0;
+        const fallbackHeight = Number.isFinite(win.innerHeight) && win.innerHeight > 0 ? win.innerHeight : 0;
+        const width = docWidth > 0 ? (fallbackWidth > 0 ? Math.min(docWidth, fallbackWidth) : docWidth) : fallbackWidth;
+        const height = docHeight > 0 ? (fallbackHeight > 0 ? Math.min(docHeight, fallbackHeight) : docHeight) : fallbackHeight;
+        return { left: 0, top: 0, right: width, bottom: height, width, height };
+    }
+    function getVisibleViewportBounds() {
+        let bounds = windowViewportBounds(window);
+        try {
+            let current = window;
+            let offsetX = 0;
+            let offsetY = 0;
+            while (current !== current.top) {
+                const frame = current.frameElement;
+                const parentWin = current.parent;
+                if (!frame || !parentWin || parentWin === current)
+                    break;
+                const frameRect = frame.getBoundingClientRect();
+                const parentBounds = windowViewportBounds(parentWin);
+                offsetX += frameRect.left + (frame.clientLeft || 0);
+                offsetY += frameRect.top + (frame.clientTop || 0);
+                const nextLeft = Math.max(bounds.left, parentBounds.left - offsetX);
+                const nextTop = Math.max(bounds.top, parentBounds.top - offsetY);
+                const nextRight = Math.min(bounds.right, parentBounds.right - offsetX);
+                const nextBottom = Math.min(bounds.bottom, parentBounds.bottom - offsetY);
+                if (nextRight > nextLeft && nextBottom > nextTop) {
+                    bounds = { left: nextLeft, top: nextTop, right: nextRight, bottom: nextBottom, width: nextRight - nextLeft, height: nextBottom - nextTop };
+                }
+                current = parentWin;
+            }
+        }
+        catch {
+            // Cross-origin or sandboxed iframes cannot inspect parent window geometry.
+        }
+        return bounds;
+    }
+    function viewportMargin(viewport) {
+        return Math.min(12, Math.max(0, Math.floor(Math.min(viewport.width, viewport.height) / 20)));
+    }
+    function applyMenuViewportConstraints(host, viewport) {
+        const margin = viewportMargin(viewport);
+        const maxWidth = Math.max(0, viewport.width - margin * 2);
+        const maxHeight = Math.max(0, viewport.height - margin * 2);
+        host.style.maxWidth = `${maxWidth}px`;
+        host.style.maxHeight = `${maxHeight}px`;
+        host.style.setProperty("--lbb-max-width", `${maxWidth}px`);
+        host.style.setProperty("--lbb-max-height", `${maxHeight}px`);
+        return { margin, maxWidth, maxHeight };
     }
     function positionMenu(host, x, y, element) {
         if (!host)
             return;
-        const margin = 12;
+        const viewport = getVisibleViewportBounds();
+        const { margin, maxWidth, maxHeight } = applyMenuViewportConstraints(host, viewport);
         const gap = 10;
+        // Reset to the viewport origin before measuring so proximity to the right or
+        // bottom edge never causes shrink-to-fit distortion before placement.
+        host.style.left = `${viewport.left}px`;
+        host.style.top = `${viewport.top}px`;
         const rect = host.getBoundingClientRect();
+        const width = Math.min(rect.width, maxWidth);
+        const height = Math.min(rect.height, maxHeight);
         const target = element.getBoundingClientRect();
-        const clampLeft = (left) => Math.max(margin, Math.min(left, innerWidth - rect.width - margin));
-        const clampTop = (top) => Math.max(margin, Math.min(top, innerHeight - rect.height - margin));
+        const pointerX = Number.isFinite(x) ? x : viewport.left + margin;
+        const pointerY = Number.isFinite(y) ? y : viewport.top + margin;
+        const minLeft = viewport.left + margin;
+        const maxLeft = Math.max(minLeft, viewport.right - width - margin);
+        const minTop = viewport.top + margin;
+        const maxTop = Math.max(minTop, viewport.bottom - height - margin);
+        const clampLeft = (left) => Math.max(minLeft, Math.min(left, maxLeft));
+        const clampTop = (top) => Math.max(minTop, Math.min(top, maxTop));
         const candidates = [
-            { left: target.right + gap, top: clampTop(y) },
-            { left: target.left - rect.width - gap, top: clampTop(y) },
-            { left: clampLeft(x), top: target.bottom + gap },
-            { left: clampLeft(x), top: target.top - rect.height - gap }
+            { left: target.right + gap, top: clampTop(pointerY) },
+            { left: target.left - width - gap, top: clampTop(pointerY) },
+            { left: clampLeft(pointerX), top: target.bottom + gap },
+            { left: clampLeft(pointerX), top: target.top - height - gap }
         ];
-        const fits = ({ left, top }) => left >= margin && top >= margin && left + rect.width <= innerWidth - margin && top + rect.height <= innerHeight - margin;
-        const overlapArea = ({ left, top }) => Math.max(0, Math.min(left + rect.width, target.right) - Math.max(left, target.left)) *
-            Math.max(0, Math.min(top + rect.height, target.bottom) - Math.max(top, target.top));
-        const fallbacks = candidates
+        const fits = ({ left, top }) => left >= minLeft && top >= minTop && left + width <= viewport.right - margin && top + height <= viewport.bottom - margin;
+        const overlapArea = ({ left, top }) => Math.max(0, Math.min(left + width, target.right) - Math.max(left, target.left)) *
+            Math.max(0, Math.min(top + height, target.bottom) - Math.max(top, target.top));
+        const pointerDistanceSq = ({ left, top }) => {
+            const dx = left + width / 2 - pointerX;
+            const dy = top + height / 2 - pointerY;
+            return dx * dx + dy * dy;
+        };
+        const fallbacks = [...candidates, { left: pointerX, top: pointerY }]
             .map(({ left, top }) => ({ left: clampLeft(left), top: clampTop(top) }))
-            .sort((left, right) => overlapArea(left) - overlapArea(right));
+            .sort((left, right) => overlapArea(left) - overlapArea(right) || pointerDistanceSq(left) - pointerDistanceSq(right));
         const position = candidates.find(fits) ?? fallbacks[0];
         host.style.left = `${position.left}px`;
         host.style.top = `${position.top}px`;
+    }
+    function clampOpenMenuToViewport() {
+        if (!menuHost)
+            return;
+        const viewport = getVisibleViewportBounds();
+        const { margin, maxWidth, maxHeight } = applyMenuViewportConstraints(menuHost, viewport);
+        const rect = menuHost.getBoundingClientRect();
+        const width = Math.min(rect.width, maxWidth);
+        const height = Math.min(rect.height, maxHeight);
+        const minLeft = viewport.left + margin;
+        const maxLeft = Math.max(minLeft, viewport.right - width - margin);
+        const minTop = viewport.top + margin;
+        const maxTop = Math.max(minTop, viewport.bottom - height - margin);
+        const currentLeft = Number.parseFloat(menuHost.style.left);
+        const currentTop = Number.parseFloat(menuHost.style.top);
+        const left = Math.max(minLeft, Math.min(Number.isFinite(currentLeft) ? currentLeft : rect.left, maxLeft));
+        const top = Math.max(minTop, Math.min(Number.isFinite(currentTop) ? currentTop : rect.top, maxTop));
+        menuHost.style.left = `${left}px`;
+        menuHost.style.top = `${top}px`;
     }
     function interceptMenuEvent(event) {
         // Let the target button handle its own event first, then prevent it from
@@ -464,7 +578,7 @@
     }
     function menuStyle() {
         const style = document.createElement("style");
-        style.textContent = `:host{display:block;width:min(340px,calc(100vw - 24px));color:#e8eaed;font:13px/1.4 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.panel,.status{box-sizing:border-box;background:#202124;border:1px solid #5f6368;border-radius:12px;box-shadow:0 18px 48px #0009}.panel{padding:14px}header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}strong{font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px;color:#fff}.target{max-width:155px;overflow:hidden;color:#9aa0a6;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;text-overflow:ellipsis;white-space:nowrap}label{display:grid;gap:7px;color:#bdc1c6;font-size:12px}textarea{box-sizing:border-box;width:100%;min-height:72px;resize:vertical;padding:9px 10px;color:#f1f3f4;background:#292a2d;border:1px solid #5f6368;border-radius:7px;outline:none;font:13px/1.4 inherit}textarea:focus{border-color:#8ab4f8;box-shadow:0 0 0 2px #8ab4f833}textarea::placeholder{color:#80868b}.actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}button{min-width:0;padding:8px 12px;color:#e8eaed;background:#3c4043;border:1px solid transparent;border-radius:7px;font:600 13px inherit;cursor:pointer}button:first-child{color:#202124;background:#8ab4f8}button:hover{filter:brightness(1.12)}button:focus-visible{outline:2px solid #8ab4f8;outline-offset:2px}button:disabled{cursor:default;filter:none;opacity:.72}.status{max-width:280px;padding:12px 14px}`;
+        style.textContent = `:host{display:block;color:#e8eaed;font:13px/1.4 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.panel,.status{box-sizing:border-box;max-width:var(--lbb-max-width,calc(100vw - 24px));max-height:var(--lbb-max-height,calc(100vh - 24px));overflow:auto;overscroll-behavior:contain;color:#e8eaed;font:13px/1.4 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#202124;border:1px solid #5f6368;border-radius:12px;box-shadow:0 18px 48px #0009}.panel{width:min(340px,var(--lbb-max-width,calc(100vw - 24px)));padding:14px}header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}strong{font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px;color:#fff}.target{max-width:155px;overflow:hidden;color:#9aa0a6;font:12px ui-monospace,SFMono-Regular,Menlo,monospace;text-overflow:ellipsis;white-space:nowrap}label{display:grid;gap:7px;color:#bdc1c6;font-size:12px}textarea{box-sizing:border-box;width:100%;min-height:72px;resize:vertical;padding:9px 10px;color:#f1f3f4;background:#292a2d;border:1px solid #5f6368;border-radius:7px;outline:none;font:13px/1.4 inherit}textarea:focus{border-color:#8ab4f8;box-shadow:0 0 0 2px #8ab4f833}textarea::placeholder{color:#80868b}.actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:14px}button{min-width:0;padding:8px 12px;color:#e8eaed;background:#3c4043;border:1px solid transparent;border-radius:7px;font:600 13px inherit;cursor:pointer}button:first-child{color:#202124;background:#8ab4f8}button:hover{filter:brightness(1.12)}button:focus-visible{outline:2px solid #8ab4f8;outline-offset:2px}button:disabled{cursor:default;filter:none;opacity:.72}.notice{margin:10px 0 0;font-size:12px}.status{width:fit-content;max-width:min(280px,var(--lbb-max-width,calc(100vw - 24px)));padding:12px 14px}`;
         return style;
     }
     function describeElement(element) {
@@ -519,6 +633,9 @@
         highlightedElement = undefined;
         removeEventListener("scroll", updateElementHighlight, true);
         removeEventListener("resize", updateElementHighlight);
+        removeEventListener("resize", clampOpenMenuToViewport);
+        window.visualViewport?.removeEventListener("resize", clampOpenMenuToViewport);
+        window.visualViewport?.removeEventListener("scroll", clampOpenMenuToViewport);
     }
     function showError(error) { window.alert(`Local Browser Bridge: ${errorMessage(error)}`); }
     function showMenuNotice(message, error = false) {
@@ -534,12 +651,16 @@
         }
         notice.textContent = message;
         notice.style.color = error ? "#f28b82" : "#81c995";
+        clampOpenMenuToViewport();
     }
     function errorMessage(error) { return error instanceof Error ? error.message : String(error); }
     async function copyText(value) {
         if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(value);
-            return;
+            try {
+                await navigator.clipboard.writeText(value);
+                return;
+            }
+            catch { /* The frame's clipboard policy can reject the async API. */ }
         }
         const textarea = document.createElement("textarea");
         textarea.value = value;
@@ -550,6 +671,15 @@
         textarea.remove();
         if (!copied)
             throw new Error("Clipboard access was denied.");
+    }
+    function generateContextUuid() {
+        if (typeof crypto?.randomUUID === "function")
+            return crypto.randomUUID();
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        const hex = [...bytes].map((value) => value.toString(16).padStart(2, "0")).join("");
+        return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
     }
     async function send(message) {
         const response = await chrome.runtime.sendMessage(message);

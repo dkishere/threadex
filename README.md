@@ -358,15 +358,24 @@ running it. The unit suite uses protocol fixtures and does not replace this
 live check.
 
 `npm run acp` exposes newline-delimited JSON-RPC over stdio for external ACP
-clients. Set `RUNNER_SERVER_URL` to the Threadex server URL (otherwise it uses
+clients (always enabled on the Threadex server, with no feature-flag env var).
+Set `RUNNER_SERVER_URL` to the Threadex server URL (otherwise it uses
 `PORT`, default 8787). Supported methods are `initialize`, `session/new`,
-`session/resume`, `session/prompt`, `session/update` and `session/cancel`.
+`session/resume`, `session/prompt`, `session/observe`, `session/unobserve`,
+`session/update` and `session/cancel`.
 Create/resume require the absolute session cwd and `mcpServers: []`; new-session
 directories must already be registered in the active workspace. The adapter
 uses the session's existing tools, model preferences and approval policy. It
 accepts text only and does not implement session listing/history replay,
 client filesystem/terminal tools or custom MCP servers. Cancellation only
 targets prompts owned by that ACP connection, including its queued feedback.
+After `session/new` or `session/resume`, an external ACP client can call
+`session/observe` (`{ sessionId, includeCurrentTurn? }`) to stream
+`session/update` notifications carrying `update._meta["threadex/turn"]`
+(`started`, `ended`, `stopped`, `failed`) for all turns in that session, and
+send `session/unobserve` (or close the stream) to stop observing. Pass
+`_meta["threadex/requireIdleSession"]: true` on `session/prompt` to reject
+queueing when the session already has a running or queued turn.
 
 The browser uses a documented **custom transport**, not the draft ACP HTTP
 transport: POST one JSON-RPC message to `/api/acp` with a stable random

@@ -7,19 +7,33 @@ import express from "express";
 import { ThreadexAcpConnection, createAcpRouter, type AcpBackend, type AcpMessage } from "./acp";
 
 function fixture() {
-  const turns = new Map<string, { sessionId: string; userInput: string; agentResponse: string; status: "todo" | "done"; runnerExitCode: number | null }>();
+  const turns = new Map<string, {
+    id: string;
+    sessionId: string;
+    userInput: string;
+    agentResponse: string;
+    status: "todo" | "running" | "done";
+    pendingReason?: string | null;
+    runnerExitCode: number | null;
+  }>();
   const queued: string[] = [], cancelled: string[] = [];
+  const enqueueOptions: Array<{ turnId: string; requireIdleSession?: boolean }> = [];
   const backend: AcpBackend = {
     async create(cwd) { return { id: "new-session", cwd }; },
     async session(id) { return id === "session" ? { id, cwd: "/project" } : null; },
-    async enqueue(sessionId, message, id) {
+    async enqueue(sessionId, message, id, options) {
       queued.push(id);
-      turns.set(id, { sessionId, userInput: message.trim(), agentResponse: "", status: "todo", runnerExitCode: null });
+      enqueueOptions.push({ turnId: id, requireIdleSession: options?.requireIdleSession });
+      turns.set(id, { id, sessionId, userInput: message.trim(), agentResponse: "", status: "todo", pendingReason: null, runnerExitCode: null });
     },
     async turn(id) { return turns.get(id) ?? null; },
+    async latestRunningTurn(sessionId) {
+      const running = [...turns.values()].filter(turn => turn.sessionId === sessionId && turn.status === "running");
+      return running.at(-1) ?? null;
+    },
     async cancel(_session, id) {
       cancelled.push(id);
-      Object.assign(turns.get(id)!, { status: "done", runnerExitCode: 143 });
+      Object.assign(turns.get(id)!, { status: "done", pendingReason: "stopped", runnerExitCode: 143 });
     }
   };
   const rpc = new ThreadexAcpConnection(backend, "test-connection-123", 2);
@@ -33,7 +47,7 @@ function fixture() {
     await call("initialize", { protocolVersion: 1 });
     await call("session/resume", { sessionId: "session", cwd: "/project", mcpServers: [] });
   };
-  return { backend, turns, queued, cancelled, rpc, output, call, ready };
+  return { backend, turns, queued, cancelled, enqueueOptions, rpc, output, call, ready };
 }
 const prompt = (text = "Keep the original selection.", requestId = "document:comment") => ({
   sessionId: "session", prompt: [{ type: "text", text }], _meta: { "threadex/requestId": requestId }
@@ -51,6 +65,8 @@ test("minimal ACP negotiates capabilities and rejects unsupported or unbound inp
   const initialized = await f.call("initialize", { protocolVersion: 2 });
   assert.equal((initialized.result as any).protocolVersion, 1);
   assert.equal((initialized.result as any).agentCapabilities.loadSession, false);
+  assert.deepEqual((initialized.result as any)._meta["threadex/observe"], { turnLifecycle: true });
+  assert.equal((initialized.result as any)._meta["threadex/feedback"].requireIdleSession, true);
   assert.equal((await f.call("session/prompt", prompt())).error?.code, -32602);
   assert.equal((await f.call("session/new", { cwd: "/project", mcpServers: [{ command: "untrusted" }] })).error?.code, -32602);
   assert.equal((await f.call("session/resume", { sessionId: "session", cwd: "/wrong", mcpServers: [] })).error?.code, -32602);
@@ -137,4 +153,89 @@ test("stdio speaks ACP JSON-RPC through the HTTP bridge and can cancel an outsta
     assert.deepEqual(replies.find(m => m.id === 3)?.result, { stopReason: "cancelled" });
     assert.equal(replies.every(m => m.jsonrpc === "2.0"), true);
   } finally { child.kill(); lines.close(); server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); }
+});
+
+test("session/observe streams turn lifecycle events across normal, parked, cancelled, failed and superseded turns", async () => {
+  const f = fixture(); await f.ready();
+  f.turns.set("turn-1", {
+    id: "turn-1", sessionId: "session", userInput: "Implement feature A",
+    agentResponse: "", status: "running", pendingReason: null, runnerExitCode: null
+  });
+  const turnEvents = () => f.output
+    .map(m => (m.params?.update as any)?._meta?.["threadex/turn"])
+    .filter(Boolean);
+
+  const observing = f.call("session/observe", { sessionId: "session" }, 40);
+  await until(() => turnEvents().some(e => e.event === "started" && e.turnId === "turn-1"));
+
+  // Parked retry must not emit a terminal event.
+  Object.assign(f.turns.get("turn-1")!, { status: "todo", pendingReason: "rate_limit", runnerExitCode: 0 });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(turnEvents().length, 1);
+
+  // Normal completion.
+  Object.assign(f.turns.get("turn-1")!, { status: "done", pendingReason: null, agentResponse: "Done A", runnerExitCode: 0 });
+  await until(() => turnEvents().some(e => e.event === "ended" && e.turnId === "turn-1"));
+
+  // Cancelled turn.
+  f.turns.set("turn-2", {
+    id: "turn-2", sessionId: "session", userInput: "Follow-up B",
+    agentResponse: "", status: "running", pendingReason: null, runnerExitCode: null
+  });
+  await until(() => turnEvents().some(e => e.event === "started" && e.turnId === "turn-2"));
+  Object.assign(f.turns.get("turn-2")!, { status: "done", pendingReason: "stopped", runnerExitCode: 143 });
+  await until(() => turnEvents().some(e => e.event === "stopped" && e.turnId === "turn-2"));
+
+  // Superseded parked turn followed by a failing turn.
+  f.turns.set("turn-3", {
+    id: "turn-3", sessionId: "session", userInput: "Parked C",
+    agentResponse: "", status: "running", pendingReason: null, runnerExitCode: null
+  });
+  await until(() => turnEvents().some(e => e.event === "started" && e.turnId === "turn-3"));
+  Object.assign(f.turns.get("turn-3")!, { status: "todo", pendingReason: "rate_limit" });
+  f.turns.set("turn-4", {
+    id: "turn-4", sessionId: "session", userInput: "Override D",
+    agentResponse: "", status: "running", pendingReason: null, runnerExitCode: null
+  });
+  await until(() => turnEvents().some(e => e.event === "started" && e.turnId === "turn-4"));
+  Object.assign(f.turns.get("turn-4")!, { status: "done", pendingReason: null, runnerExitCode: 1 });
+  await until(() => turnEvents().some(e => e.event === "failed" && e.turnId === "turn-4"));
+
+  await f.rpc.handle({ jsonrpc: "2.0", method: "session/unobserve", params: { sessionId: "session" } }, m => f.output.push(m));
+  await observing;
+  assert.deepEqual(f.output.find(m => m.id === 40)?.result, { stopped: true });
+  assert.deepEqual(turnEvents().map(e => [e.turnId, e.event, e.stopReason]), [
+    ["turn-1", "started", undefined],
+    ["turn-1", "ended", "end_turn"],
+    ["turn-2", "started", undefined],
+    ["turn-2", "stopped", "cancelled"],
+    ["turn-3", "started", undefined],
+    ["turn-3", "stopped", "cancelled"],
+    ["turn-4", "started", undefined],
+    ["turn-4", "failed", "error"]
+  ]);
+});
+
+test("session/observe respects includeCurrentTurn: false and session/prompt forwards requireIdleSession", async () => {
+  const f = fixture(); await f.ready();
+  f.turns.set("existing-turn", {
+    id: "existing-turn", sessionId: "session", userInput: "Already running",
+    agentResponse: "", status: "running", pendingReason: null, runnerExitCode: null
+  });
+  const observing = f.call("session/observe", { sessionId: "session", includeCurrentTurn: false }, 50);
+  await until(() => f.output.some(m => (m.params?.update as any)?._meta?.["threadex/observe"]?.active === true));
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(f.output.some(m => (m.params?.update as any)?._meta?.["threadex/turn"]?.turnId === "existing-turn"), false);
+  await f.rpc.handle({ jsonrpc: "2.0", method: "session/unobserve", params: { sessionId: "session" } }, m => f.output.push(m));
+  await observing;
+
+  const pending = f.call("session/prompt", {
+    sessionId: "session",
+    prompt: [{ type: "text", text: "Queue only when idle" }],
+    _meta: { "threadex/requestId": "idle-req", "threadex/requireIdleSession": true }
+  }, 51);
+  await until(() => f.enqueueOptions.length === 1);
+  assert.equal(f.enqueueOptions[0].requireIdleSession, true);
+  Object.assign(f.turns.get(f.enqueueOptions[0].turnId)!, { status: "done", runnerExitCode: 0 });
+  await pending;
 });

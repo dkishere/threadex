@@ -50,7 +50,7 @@ export type ChatMessage = {
   /** True when the turn was submitted through the Auto gear. */
   autoModel?: boolean;
   /** Provider that selected an Auto turn's model. */
-  autoModelProvider?: "typesafe" | "openai" | "llm" | "fake" | "fallback";
+  autoModelProvider?: "typesafe" | "google" | "openai" | "llm" | "fake" | "fallback";
   autoModelConfidence?: number;
   /** Token usage recorded for this turn, when the runner reports it. */
   tokenIn?: number;
@@ -60,6 +60,7 @@ export type ChatMessage = {
   /** Subagent usage, reported separately from tokenIn/tokenOut. */
   subagentUsage?: SubagentTokenUsage;
   kind?: "steer";
+  origin?: string;
   pending?: boolean;
   liveItems?: LiveItem[];
   segments?: MessageSegment[];
@@ -205,7 +206,7 @@ export type StreamEvent =
   | { type: "approval.resolved"; data: ApprovalEventData & { decision?: unknown; error?: string } }
   | {
       type: "auto_model.selected";
-      data: SessionAutoModelConfig & { turnId: string; provider: "typesafe" | "openai" | "llm" | "fake" | "fallback"; reason: string; confidence?: number };
+      data: SessionAutoModelConfig & { turnId: string; provider: "typesafe" | "google" | "openai" | "llm" | "fake" | "fallback"; reason: string; confidence?: number };
     }
   | {
       type: "auto_model.phase_transition";
@@ -215,9 +216,9 @@ export type StreamEvent =
       type: "pending";
       data: { sessionId: string; turnId?: string; threadId?: string; message: string; queued?: boolean; stopped?: boolean };
     }
-  | { type: "result"; data: { sessionId: string; turnId?: string; threadId?: string; elapsedMs: number; reply: string; promptSuggestion?: string } }
+  | { type: "result"; data: { sessionId: string; turnId?: string; threadId?: string; chatgptHarness?: "freehand"; elapsedMs: number; reply: string; promptSuggestion?: string } }
   | { type: "done"; data: { ok: true } }
-  | { type: "error"; data: { message: string; needsLogin?: boolean; account?: AccountRecord } };
+  | { type: "error"; data: { message: string; chatgptHarness?: "freehand"; needsLogin?: boolean; account?: AccountRecord } };
 
 export type ItemEventType = "item.started" | "item.updated" | "item.completed";
 export type StructuredCommentType = "answer" | "action" | "edit" | "verification" | "solution" | "wait";
@@ -245,7 +246,13 @@ export type TurnIssueCopyPayload = {
   solution: string | null;
   blocker?: string;
 };
-export type LiveItemOrigin = { originThreadId?: string; originTurnId?: string; sortCreated?: string };
+export type LiveItemOrigin = {
+  originThreadId?: string;
+  originTurnId?: string;
+  sortCreated?: string;
+  /** Client-side first-seen time for streamed items that carry no stored event time yet. */
+  receivedAt?: string;
+};
 
 export type LiveItem = LiveItemOrigin & (
   | {
@@ -375,6 +382,8 @@ export type MessageSegment =
       createdAt?: string;
       attachments?: MessageAttachment[];
       forcePlan?: boolean;
+      origin?: string;
+      pending?: boolean;
     };
 
 export type CodexEventSummary = {
@@ -473,6 +482,7 @@ export type StreamTarget = {
   viewKey: number;
   textByItemId: Record<string, string>;
   liveItemEventRankById: Record<string, number>;
+  liveItemReceivedAtById?: Record<string, string>;
   // Items already shown as commentary; their plain-text events (Claude streams
   // text before classifying it, and replays resend them) must not re-append.
   commentaryItemKeys?: Set<string>;
@@ -603,7 +613,7 @@ export type SessionTurnRecord = {
   id: string;
   sessionId: string;
   nativeThreadId?: string | null;
-  provider?: "codex" | "claude" | null;
+  provider?: "codex" | "claude" | "agy" | "kiro" | null;
   nativeUpdatedAt?: string | null;
   loopMode?: boolean;
   accountId: string | null;
@@ -622,8 +632,10 @@ export type SessionTurnRecord = {
     attachments?: MessageAttachment[];
     forcePlan?: boolean;
     created?: string;
-    /** Who sent the steer; Threadex-injected sources ("intent-approval", "automation") stay out of the timeline. */
+    /** Who sent the steer; Threadex-injected sources ("intent-approval", "automation") stay out of the timeline unless origin is "side-chat". */
     source?: string;
+    /** Optional display origin (for example "side-chat") for explicit timeline rendering. */
+    origin?: string;
   }>;
   tokenIn: number;
   tokenOut: number;

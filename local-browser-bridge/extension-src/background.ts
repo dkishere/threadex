@@ -13,6 +13,7 @@ type Settings = {
 };
 type PendingPageValueRequest = { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
 type InjectionReceiver = { tabId: number; windowId: number; name: string };
+type ContextFrame = { frameId: number; tabUrl: string };
 type StoredContextScreenshot = {
   key: string;
   blob: Blob;
@@ -130,6 +131,7 @@ async function runtime(message: any, sender: chrome.runtime.MessageSender): Prom
   if (message?.type === "revokeWebsiteGrant") { const state = await config(); if (message.origin === "*") await chrome.storage.local.remove("websiteGrants"); else if (typeof message.origin === "string") { delete state.websiteGrants[message.origin]; await chrome.storage.local.set({ websiteGrants: state.websiteGrants }); } return { revoked: true }; }
   if (message?.type === "pageValueMappings") return pageValueMappings("get");
   if (message?.type === "setPageValueMappings") return pageValueMappings("set", message.mappings);
+  if (message?.type === "pageSelectionAvailable") return Boolean(pageContextSource(sender));
   if (message?.type === "pageInjectionConfig") return pageInjectionConfig(sender);
   if (message?.type === "captureContextScreenshot") return captureContextScreenshot(sender);
   if (message?.type === "storePageSnapshot") return storePageSnapshot(message.key, message.snapshot, sender);
@@ -149,10 +151,50 @@ function pageValueMappings(action: "get" | "set", mappings?: unknown): Promise<u
   });
 }
 function rejectPageValueRequests(message: string): void { for (const pending of pendingPageValueRequests.values()) { clearTimeout(pending.timer); pending.reject(new Error(message)); } pendingPageValueRequests.clear(); }
-async function pageInjectionConfig(sender: chrome.runtime.MessageSender): Promise<{ enabled: boolean; tabId: number; mappings: unknown[]; receiver: InjectionReceiver | null }> {
-  const tabId = sender.tab?.id; const tabUrl = sender.tab?.url;
-  if (!Number.isInteger(tabId) || typeof tabUrl !== "string") throw new Error("Page injection requires an HTTP(S) tab.");
-  const page = new URL(tabUrl); if (page.protocol !== "http:" && page.protocol !== "https:") throw new Error("Page injection requires an HTTP(S) tab.");
+function isHttpPage(url: unknown): url is string {
+  return typeof url === "string" && /^https?:\/\//.test(url);
+}
+function isEmbeddedFrameUrl(url: unknown): url is string {
+  if (typeof url !== "string") return false;
+  if (/^about:(?:srcdoc|blank)(?:[?#].*)?$/.test(url)) return true;
+  if (url.startsWith("blob:")) return isHttpPage(url.slice("blob:".length));
+  return false;
+}
+function isSupportedSubframeUrl(url: unknown): url is string {
+  return isHttpPage(url) || isEmbeddedFrameUrl(url);
+}
+function sameOriginHttpUrl(candidate: unknown, referenceUrl: string): candidate is string {
+  if (!isHttpPage(candidate)) return false;
+  try {
+    const candidateUrl = new URL(candidate);
+    const reference = new URL(referenceUrl);
+    return (candidateUrl.protocol === "http:" || candidateUrl.protocol === "https:") && candidateUrl.origin === reference.origin;
+  } catch {
+    return false;
+  }
+}
+function isMatchingFrameUrl(candidate: unknown, referenceUrl: string, isSubframe: boolean): candidate is string {
+  const reference: string = referenceUrl;
+  if (isHttpPage(reference as unknown)) return sameOriginHttpUrl(candidate, reference);
+  if (!isSubframe || !isEmbeddedFrameUrl(reference as unknown) || !isEmbeddedFrameUrl(candidate)) return false;
+  if (reference.startsWith("about:srcdoc")) return candidate.startsWith("about:srcdoc");
+  if (reference.startsWith("about:blank")) return candidate.startsWith("about:blank");
+  if (reference.startsWith("blob:")) return candidate.split("#", 1)[0] === reference.split("#", 1)[0];
+  return false;
+}
+function pageContextSource(sender: chrome.runtime.MessageSender): { tabId: number; url: string; frame?: ContextFrame } | undefined {
+  const tabId = sender.tab?.id;
+  const tabUrl = sender.tab?.url;
+  const url = sender.url;
+  const isSubframe = typeof sender.frameId === "number" && sender.frameId > 0;
+  if (typeof tabId !== "number" || !isHttpPage(tabUrl) || typeof url !== "string") return undefined;
+  if (isSubframe ? !isSupportedSubframeUrl(url) : !isHttpPage(url)) return undefined;
+  const frame = isSubframe ? { frameId: sender.frameId!, tabUrl } : undefined;
+  return { tabId, url, frame };
+}
+async function pageInjectionConfig(sender: chrome.runtime.MessageSender): Promise<{ enabled: boolean; tabId: number; frame?: ContextFrame; mappings: unknown[]; receiver: InjectionReceiver | null }> {
+  const source = pageContextSource(sender);
+  if (!source) throw new Error("Page injection requires an HTTP(S) page.");
   const currentTabReceiver = await injectionReceiverForTab(sender.tab!);
   let mappings: unknown[] = [];
   if (socket?.readyState === WebSocket.OPEN) {
@@ -161,7 +203,7 @@ async function pageInjectionConfig(sender: chrome.runtime.MessageSender): Promis
   // A receiver can also be the source page: this makes it possible to attach
   // context for a control in Session Manager itself. Otherwise use another
   // registered loopback receiver, excluding the source tab.
-  return { enabled: true, tabId: tabId!, mappings, receiver: currentTabReceiver ?? await findInjectionReceiver(tabId!) };
+  return { enabled: true, tabId: source.tabId, frame: source.frame, mappings, receiver: currentTabReceiver ?? await findInjectionReceiver(source.tabId) };
 }
 async function captureContextScreenshot(sender: chrome.runtime.MessageSender): Promise<{ key: string; mimeType: "image/webp"; capturedAt: string; width: number; height: number }> {
   const tabId = sender.tab?.id; const windowId = sender.tab?.windowId; const tabUrl = sender.tab?.url;
@@ -198,12 +240,16 @@ async function captureContextScreenshot(sender: chrome.runtime.MessageSender): P
   }
 }
 async function storePageSnapshot(keyValue: unknown, snapshotValue: unknown, sender: chrome.runtime.MessageSender): Promise<{ key: string }> {
-  const tabId = sender.tab?.id; const tabUrl = sender.tab?.url;
-  if (!Number.isInteger(tabId) || typeof tabUrl !== "string" || !record(snapshotValue)) throw new Error("Page snapshot requires an HTTP(S) tab.");
-  const page = new URL(tabUrl); if (page.protocol !== "http:" && page.protocol !== "https:") throw new Error("Page snapshot requires an HTTP(S) tab.");
+  const source = pageContextSource(sender);
+  if (!source || !record(snapshotValue)) throw new Error("Page snapshot requires an HTTP(S) page.");
   const key = string(keyValue, "key");
-  if (!key.startsWith(`${contextKeyPrefix}${tabId}:`)) throw new Error("Invalid page snapshot key.");
-  if (snapshotValue.kind !== "browser-bridge-context-snapshot" || snapshotValue.tabId !== tabId || snapshotValue.url !== tabUrl) throw new Error("Invalid page snapshot payload.");
+  if (!key.startsWith(`${contextKeyPrefix}${source.tabId}:`)) throw new Error("Invalid page snapshot key.");
+  if (
+    snapshotValue.kind !== "browser-bridge-context-snapshot" ||
+    snapshotValue.tabId !== source.tabId ||
+    !isMatchingFrameUrl(snapshotValue.url, source.url, Boolean(source.frame)) ||
+    snapshotValue.frameId !== source.frame?.frameId
+  ) throw new Error("Invalid page snapshot payload.");
   const serialized = JSON.stringify(snapshotValue);
   if (serialized.length > 256_000) throw new Error("Page snapshot payload is too large.");
   const capturedAt = typeof snapshotValue.capturedAt === "string" && Number.isFinite(Date.parse(snapshotValue.capturedAt))
@@ -221,22 +267,23 @@ async function storePageSnapshot(keyValue: unknown, snapshotValue: unknown, send
   return { key };
 }
 async function submitPageContext(input: unknown, sender: chrome.runtime.MessageSender, receiverTabId: unknown): Promise<unknown> {
-  const tabId = sender.tab?.id; const tabUrl = sender.tab?.url;
-  if (!Number.isInteger(tabId) || typeof tabUrl !== "string" || !record(input) || input.kind !== "browser-bridge-context") throw new Error("Invalid page context.");
-  if (typeof input["extension-context-key"] !== "string" || JSON.stringify(input).length > 512_000) throw new Error("Invalid page context payload.");
+  if (!record(input) || typeof input["extension-context-key"] !== "string" || JSON.stringify(input).length > 512_000) throw new Error("Invalid page context payload.");
   if (!Number.isInteger(receiverTabId)) throw new Error("The target agent tab is no longer registered.");
-  const context = await withReactComponents({ ...input, tabId, url: tabUrl }, tabId as number);
+  const context = await enrichPageContext(input, sender);
   const target = await chrome.tabs.get(receiverTabId as number);
   const receiver = await injectionReceiverForTab(target);
   if (!receiver) throw new Error("The target agent tab is no longer registered.");
-  const injected = await chrome.tabs.sendMessage(receiver.tabId, { type: "injectBrowserContext", context }) as { ok?: boolean; error?: string } | undefined;
+  const injected = await chrome.tabs.sendMessage(receiver.tabId, { type: "injectBrowserContext", context }, { frameId: 0 }) as { ok?: boolean; error?: string } | undefined;
   if (injected?.ok !== true) throw new Error(injected?.error || "Threadex did not attach the page context.");
   return { added: true, receiver: { tabId: receiver.tabId, name: receiver.name } };
 }
 async function enrichPageContext(input: unknown, sender: chrome.runtime.MessageSender): Promise<Record<string, unknown>> {
-  const tabId = sender.tab?.id; const tabUrl = sender.tab?.url;
-  if (!Number.isInteger(tabId) || typeof tabUrl !== "string" || !record(input) || input.kind !== "browser-bridge-context") throw new Error("Invalid page context.");
-  return withReactComponents({ ...input, tabId, url: tabUrl }, tabId as number);
+  const source = pageContextSource(sender);
+  if (!source || !record(input) || input.kind !== "browser-bridge-context") throw new Error("Invalid page context.");
+  const url = isMatchingFrameUrl(input.url, source.url, Boolean(source.frame)) ? input.url : source.url;
+  const context = { ...input, tabId: source.tabId, url, ...source.frame };
+  // The debugger evaluation used for React metadata runs in the top document.
+  return source.frame ? context : withReactComponents(context, source.tabId);
 }
 async function withReactComponents(context: Record<string, unknown>, tabId: number): Promise<Record<string, unknown>> {
   const selector = typeof context.selector === "string" ? context.selector : "";
@@ -262,7 +309,7 @@ async function findInjectionReceiver(excludeTabId: number): Promise<InjectionRec
 async function injectionReceiverForTab(tab: chrome.tabs.Tab): Promise<InjectionReceiver | null> {
   if (!Number.isInteger(tab.id) || !Number.isInteger(tab.windowId) || !isLoopbackPage(tab.url)) return null;
   try {
-    const response = await chrome.tabs.sendMessage(tab.id!, { type: "browserContextReceiver" }) as { name?: unknown } | undefined;
+    const response = await chrome.tabs.sendMessage(tab.id!, { type: "browserContextReceiver" }, { frameId: 0 }) as { name?: unknown } | undefined;
     const name = typeof response?.name === "string" ? response.name.trim().slice(0, 120) : "";
     return name ? { tabId: tab.id!, windowId: tab.windowId, name } : null;
   } catch {
@@ -280,12 +327,10 @@ function isLoopbackPage(value: string | undefined): boolean {
 async function injectExistingContentScripts(): Promise<void> {
   if (!chrome.scripting) return;
   const tabs = await chrome.tabs.query({});
-  await Promise.allSettled(tabs.filter((item) => {
-    try { const url = new URL(item.url || ""); return typeof item.id === "number" && (url.protocol === "http:" || url.protocol === "https:"); }
-    catch { return false; }
-  }).map(async (item) => {
+  await Promise.allSettled(tabs.filter((item) => typeof item.id === "number" && isHttpPage(item.url)).map(async (item) => {
+    const tabId = item.id!;
     await chrome.scripting.executeScript({
-      target: { tabId: item.id! },
+      target: { tabId },
       world: "MAIN",
       func: () => {
         const legacyWindow = window as typeof window & { __codexBrowserBridgeContextMenu?: { dispose?: () => void } };
@@ -294,7 +339,11 @@ async function injectExistingContentScripts(): Promise<void> {
         for (const menu of document.querySelectorAll("[data-codex-browser-bridge-menu],[data-local-browser-bridge-menu],[data-local-browser-bridge-highlight]")) menu.remove();
       }
     });
-    await chrome.scripting.executeScript({ target: { tabId: item.id! }, files: ["content.js"] });
+    const frames = await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null);
+    const frameIds = [0, ...(frames ?? []).filter((frame) => frame.frameId !== 0 && isSupportedSubframeUrl(frame.url)).map((frame) => frame.frameId)];
+    // Inject independently so one restricted or navigating frame cannot block
+    // the other documents in an already open tab.
+    await Promise.allSettled(frameIds.map((frameId) => chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files: ["content.js"] })));
   }));
 }
 async function execute(command: Command): Promise<unknown> {

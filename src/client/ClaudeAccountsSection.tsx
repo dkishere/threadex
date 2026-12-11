@@ -1,5 +1,5 @@
 import { Loader2, RefreshCw, Trash2, UserPlus } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react";
 import { formatQuotaPercent, formatQuotaWindowReset } from "./accountFormatters";
 import { formatTimestampShort } from "./formatters";
 
@@ -67,16 +67,17 @@ export function useClaudeAccounts(workspaceId: string | null, sessionId: string 
     void load();
   }, [load]);
 
-  // Usage is only fetched on login or a manual refresh, so refresh logged-in accounts
-  // whose windows are unknown or already reset, at most once per throttle interval.
+  const reloadAfterUsageRefresh = useEffectEvent(() => void load());
+
   useEffect(() => {
-    const stale = (listing?.accounts ?? []).filter((account) => claudeUsageNeedsRefresh(account)
-      && Date.now() - (autoRefreshedAt.get(account.id) ?? 0) >= CLAUDE_USAGE_AUTO_REFRESH_MS);
+    const now = Date.now();
+    const stale = (listing?.accounts ?? []).filter((account) => claudeUsageNeedsRefresh(account, now)
+      && now - (autoRefreshedAt.get(account.id) ?? 0) >= CLAUDE_USAGE_AUTO_REFRESH_MS);
     if (stale.length === 0) return;
-    for (const account of stale) autoRefreshedAt.set(account.id, Date.now());
-    void Promise.allSettled(stale.map((account) => request(`/api/claude-accounts/${encodeURIComponent(account.id)}/refresh`, { method: "POST" })))
-      .then(() => load());
-  }, [listing, load]);
+    for (const account of stale) autoRefreshedAt.set(account.id, now);
+    void Promise.allSettled(stale.map((account) => request(`/api/claude-accounts/${encodeURIComponent(account.id)}/usage`, { method: "POST" })))
+      .then(() => reloadAfterUsageRefresh());
+  }, [listing]);
 
   async function run(id: string, operation: () => Promise<void>) {
     setBusyId(id);
@@ -302,9 +303,9 @@ export function ClaudeAccountsSection({ claude, onLogin }: { claude: ClaudeAccou
                 </span>
                 <span className="account-popover-quota">
                   {limited && <span>Limit <strong>0%</strong><small>Reset: {formatQuotaWindowReset({ resetAt: quota?.limitResetsAt ?? null }, "relative")}</small></span>}
-                  {!limited && quota?.fiveHour && <span>5hr <strong>{formatQuotaPercent(claudeQuotaWindow(quota.fiveHour))}</strong><small>Auto reset: {formatQuotaWindowReset({ resetAt: quota.fiveHour.resetsAt }, "relative")}</small></span>}
-                  {!limited && quota?.weekly && <span>Weekly <strong>{formatQuotaPercent(claudeQuotaWindow(quota.weekly))}</strong><small>Reset: {formatQuotaWindowReset({ resetAt: quota.weekly.resetsAt }, "dateTime")}</small></span>}
-                  {!limited && !quota?.fiveHour && !quota?.weekly && <span title={quota?.reportText}>{account.loggedIn ? "Usage unavailable" : "—"}</span>}
+                  {!limited && !account.quotaError && quota?.fiveHour && <span>5hr <strong>{formatQuotaPercent(claudeQuotaWindow(quota.fiveHour))}</strong><small>Auto reset: {formatQuotaWindowReset({ resetAt: quota.fiveHour.resetsAt }, "relative")}</small></span>}
+                  {!limited && !account.quotaError && quota?.weekly && <span>Weekly <strong>{formatQuotaPercent(claudeQuotaWindow(quota.weekly))}</strong><small>Reset: {formatQuotaWindowReset({ resetAt: quota.weekly.resetsAt }, "dateTime")}</small></span>}
+                  {!limited && (account.quotaError || (!quota?.fiveHour && !quota?.weekly)) && <span title={account.quotaError ?? quota?.reportText}>{account.loggedIn ? "Usage unavailable" : "—"}</span>}
                 </span>
               </button>
               <div className="claude-account-actions">
@@ -343,19 +344,25 @@ function isQuotaWindowExpired(window: QuotaWindow, now: number) {
   return window.resetsAt !== null && window.resetsAt <= now;
 }
 
-/** True when a logged-in account shows no current usage: no known percentage, or a window already reset. */
+/** A known Claude quota can change before its reset, so refresh old snapshots as well. */
 export function claudeUsageNeedsRefresh(account: ClaudeAccount, now = Date.now()) {
   if (!account.loggedIn) return false;
+  const updatedAt = Date.parse(account.quotaUpdatedAt ?? "");
   const windows = claudeWindows(account);
-  return windows.length === 0
-    || windows.every((window) => window.usedPercent === null)
+  // A run-time limit event for a new window carries its reset but no percentage, so any
+  // window without one needs /usage again (still at most once per auto-refresh interval).
+  return !Number.isFinite(updatedAt)
+    || now - updatedAt >= CLAUDE_USAGE_AUTO_REFRESH_MS
+    || windows.length === 0
+    || windows.some((window) => window.usedPercent === null)
     || windows.some((window) => isQuotaWindowExpired(window, now));
 }
 
 export function formatClaudeRemaining(account: ClaudeAccount, now = Date.now()) {
   if (isClaudeLimited(account, now)) return "0%";
+  if (account.quotaError) return "Error";
   const used = claudeWindows(account).flatMap((window) => window.usedPercent === null || isQuotaWindowExpired(window, now) ? [] : [window.usedPercent]);
-  if (used.length === 0) return account.quotaError ? "Error" : "Unknown";
+  if (used.length === 0) return "Unknown";
   return `${Math.round(Math.max(0, 100 - Math.max(...used)))}%`;
 }
 

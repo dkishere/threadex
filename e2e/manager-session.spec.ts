@@ -66,6 +66,40 @@ async function shellFixture(page: Page, search = "view=actor&actorId=root-1") {
     row: (id: string) => page.locator(`nav#sidebar-panel-actors button.actor-list-row[data-actor-id="${id}"]`) };
 }
 
+for (const hasHistory of [false, true]) test(`asking side chat from an embedded response reveals the matching ${hasHistory ? "existing" : "empty"} side chat and keeps each quote`, async ({ page }) => {
+  await shellFixture(page, "sessionId=sess-started#view=workspace-chat");
+  const session = { id: "sess-started", workspaceId: "actors-test", title: "Quoted task", threadId: null };
+  const turns = [{ id: "turn-quoted", sessionId: session.id, userInput: "Question", agentResponse: "First selected response. Second selected response.", status: "done", created: timestamp, updated: timestamp, tokenIn: 0, tokenOut: 0, accountId: null }];
+  await page.route("**/api/sessions/sess-started/snapshot", route => route.fulfill({ json: { session, turns } }));
+  await page.route("**/api/sessions/switch", route => route.fulfill({ json: { session, turns } }));
+  await page.route("**/api/sessions/*/side-chats", route => route.fulfill({ json: { sideChats: hasHistory ? [{ id: "old-entry", sessionId: session.id, question: "Previous question", answer: "Previous answer", model: DEFAULT_MODEL, created: timestamp }] : [], jobs: [] } }));
+  let submissions = 0;
+  await page.route("**/api/session-inspector/ask", route => { submissions++; return route.fulfill({ json: {} }); });
+  await page.reload();
+  const panel = page.locator(".manager-details > .session-main-block");
+  const response = panel.locator(".message.assistant .markdown-content").filter({ hasText: "First selected response" }).last();
+  await expect(response).toContainText("First selected response");
+  async function quoteResponse() {
+    await response.evaluate(element => {
+      const selection = window.getSelection()!;
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      element.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    await page.getByRole("button", { name: "Ask side chat" }).click();
+    await expect(panel.locator("#session-panel-side-chat")).toBeVisible();
+    await expect(panel.locator(".side-chat-composer")).toContainText("First selected response");
+  }
+  await quoteResponse();
+  if (hasHistory) await expect(panel.getByText("Previous answer")).toBeVisible();
+  await panel.getByRole("button", { name: "Restore manager layout" }).click();
+  await quoteResponse();
+  await expect(panel.locator(".composer-response-quote")).toHaveCount(2);
+  expect(submissions).toBe(0);
+});
+
 for (const width of [1440, 900, 390]) {
   test(`manager keeps chat mounted while claims and tasks open beside it at ${width}px`, async ({ page }) => {
     const s = await shellFixture(page, "view=workspace-chat");
@@ -594,7 +628,9 @@ test("manager ignores a late session response and recovers from a missing sessio
 test("a reloaded group chat + session link keeps the composer and explains an ended worker instead of a blank", async ({ page }) => {
   const s = await shellFixture(page, "sessionId=sess-started#view=workspace-chat");
   let group: unknown = null;
-  await page.route("**/api/sessions/sess-started/snapshot", route => route.fulfill({ json: { session: { id: "sess-started", workspaceId: "actors-test", title: "Linked task" }, turns: [] } }));
+  const linkedSnapshot = { session: { id: "sess-started", workspaceId: "actors-test", title: "Linked task" }, turns: [] };
+  await page.route("**/api/sessions/sess-started/snapshot", route => route.fulfill({ json: linkedSnapshot }));
+  await page.route("**/api/sessions/switch", route => route.fulfill({ json: route.request().postDataJSON()?.sessionId === "sess-started" ? linkedSnapshot : { session: null, turns: [] } }));
   await page.route("**/api/concurrent/sessions/sess-started", route => route.fulfill({ json: { group } }));
   await page.reload();
   const details = page.locator(".manager-details > .session-main-block");

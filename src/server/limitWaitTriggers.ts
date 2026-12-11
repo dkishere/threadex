@@ -1,10 +1,11 @@
+import type { ModelProvider } from "../modelCatalog";
 import type { LimitWaitScope } from "./pendingTurnRouting";
 
 /** A pending turn as seen by an account-switch trigger; read-only projection. */
 export type AccountSwitchPendingTurn = {
   sessionId: string;
   workspaceId: string;
-  provider: "codex" | "claude";
+  provider: ModelProvider;
   rateLimited: boolean;
   sessionAccountId: string | null;
   turnAccountId: string | null;

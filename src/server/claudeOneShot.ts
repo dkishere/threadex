@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { ClaudeStreamMapper, type ClaudeUsage } from "./claudeEvents";
-import { buildClaudeUserMessage, claudeEffort, claudeEnvironment, loadSdk, type SdkModule } from "./claudeRunner";
+import { buildClaudeUserMessage, claudeEffort, claudeEnvironment, loadSdk, type ClaudeInputPart, type SdkModule } from "./claudeRunner";
 import type { ModelTokenUsage } from "./modelTokenUsage";
 import { claudeAuthHome, claudeCredentialStore, prepareClaudeHome, type ClaudeCredentialStore } from "./claudeHome";
 
@@ -20,6 +20,7 @@ import { claudeAuthHome, claudeCredentialStore, prepareClaudeHome, type ClaudeCr
 export type ClaudeOneShotOptions = {
   model: string;
   prompt: string;
+  images?: Extract<ClaudeInputPart, { type: "image" }>[];
   systemPrompt: string;
   /** A Threadex Claude account; null uses the machine's default Claude login. */
   configDir?: string | null;
@@ -105,7 +106,7 @@ async function runClaudeOneShotQuery(options: ClaudeOneShotOptions, home: string
   let releaseInput: () => void = () => {};
   const inputDone = new Promise<void>((resolve) => { releaseInput = resolve; });
   async function* input() {
-    yield buildClaudeUserMessage([{ type: "text", text: options.prompt }], "");
+    yield buildClaudeUserMessage([{ type: "text", text: options.prompt }, ...(options.images ?? [])], "");
     // Keep the input stream open until the result arrives, as runClaudeTurn does.
     await inputDone;
   }

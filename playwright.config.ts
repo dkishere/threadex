@@ -54,7 +54,8 @@ export default defineConfig({
         SESSION_SUMMARIZER_IDLE_MS: "3600000",
         SESSION_SUMMARIZER_SWEEP_MS: "3600000",
         SESSION_SUMMARIZER_PROVIDER: "mock",
-        SESSION_SUMMARIZER_MOCK_RESPONSE: "E2E summary"
+        SESSION_SUMMARIZER_MOCK_RESPONSE: "E2E summary",
+        SESSION_QUESTION_MOCK_RESPONSE: "E2E side chat answer"
       }
     },
     {

@@ -13,6 +13,9 @@ const persist = new URLSearchParams(location.search).has("persistence");
 const comments = Array.from({ length: 150 }, (_, index) => ({
   id: `comment-${index}`, type: "live", item: {
     id: `comment-${index}`, itemType: "agent_message", eventType: "item.completed", text: "",
+    // Stored times use the DuckDB TIMESTAMPTZ text shape. Comment 1 has none,
+    // to cover the missing-time boundary.
+    sortCreated: index === 1 ? undefined : "2026-11-26 13:46:33.123+00",
     comment: {
       extracts: [{ type: "action", shortMsg: `Finished action ${index}` }],
       get detail() { detailReads++; return `Detail ${index}\n\n${"Long **hidden** detail.\n\n".repeat(30)}`; }

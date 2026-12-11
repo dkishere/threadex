@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { MessageCircle } from "lucide-react";
-import { actorProjectGroups, type ActorMemoryContent, type ActorProject, type DomainActor } from "../domainActors";
+import { actorProjectGroups, showProjectGroupChat, type ActorMemoryContent, type ActorProject, type DomainActor } from "../domainActors";
 import { ACTOR_MODEL_TIERS, ACTOR_MODEL_TIER_LABELS, DEFAULT_MODEL, MODEL_OPTIONS, actorAllowedModels, actorAllowedModelTiers, actorModelTier, modelEfforts, modelLabel, normalizeModelEffort, type ActorModelTier } from "../modelCatalog";
 import { apiJson } from "./apiClient";
 import { isAuthRequired, notifyActorRoomChanged } from "./actorRoomState";
@@ -203,7 +203,7 @@ export function WorkerSettingsPanel({ workspaceId, workspaceName, onOpen, onOpen
   const chooser = (actor: DomainActor, sub: boolean) => <button type="button" key={actor.id} aria-pressed={selected === actor.id}
     onClick={() => { setNotice(""); setSelected(actor.id); }}>{sub ? "↳ " : ""}{actor.name}</button>;
   return <section className="roundtable-library worker-settings" aria-label="Workers">
-    <div className="settings-section-heading"><div><h3>Workers</h3><p>Workspace: {workspaceName}. Configure worker identity, models, projects, role and memory here. Workers are grouped by project; each project has its own group chat.</p></div></div>
+    <div className="settings-section-heading"><div><h3>Workers</h3><p>Workspace: {workspaceName}. Configure worker identity, models, projects, role and memory here.</p></div></div>
     <button type="button" className="secondary" disabled={loading} onClick={() => { setSelected(null); setActors(null); setRevision(value => value + 1); }}>Reload workers</button>
     {loading && <p role="status">Loading workers…</p>}
     {error && <p role="alert">{authRequired ? "Sign in to configure workers. " : ""}{error}</p>}
@@ -211,7 +211,7 @@ export function WorkerSettingsPanel({ workspaceId, workspaceName, onOpen, onOpen
       <div className="worker-project-groups">
         {groups.map(group => <section key={group.key} className="worker-project-group" aria-labelledby={`worker-group-${group.key.replace(/[^A-Za-z0-9_-]/g, "_")}`} data-group-key={group.key}>
           <header><h4 id={`worker-group-${group.key.replace(/[^A-Za-z0-9_-]/g, "_")}`}>{group.name}{!group.registered && " (no longer registered)"}</h4>
-            <button type="button" className="secondary" aria-label={`Open ${group.name} group chat`} onClick={() => onOpenRoom(group.key)}><MessageCircle aria-hidden="true" />Group chat</button></header>
+            {showProjectGroupChat(group, actors) && <button type="button" className="secondary" aria-label={`Open ${group.name} group chat`} onClick={() => onOpenRoom(group.key)}><MessageCircle aria-hidden="true" />Group chat</button>}</header>
           <div className="sidebar-view-tabs" role="group" aria-label={`Choose worker in ${group.name}`}>
             {group.actorIds.flatMap(id => actors.find(actor => actor.id === id) ?? []).flatMap(root => [chooser(root, false), ...childrenOf(root.id).map(child => chooser(child, true))])}
             {!group.actorIds.length && <span className="worker-project-empty">No workers</span>}
